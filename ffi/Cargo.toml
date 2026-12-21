@@ -1,0 +1,16 @@
+[package]
+name = "tghub-sync-ffi"
+description = "C ABI of the TGHub Sync client core for the iOS, Android and Desktop clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# rlib: linked into a client's own Rust bundle (Android). staticlib: linked directly (Desktop, iOS).
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+tghub-sync-core.workspace = true

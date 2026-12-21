@@ -1,0 +1,32 @@
+# Dependency policy (cargo-deny). The core is linked into GPL clients, one of which may be GPL-2.0-only:
+# only licences compatible with GPL-2.0 are allowed, dual "MIT OR Apache-2.0" crates are taken under MIT.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec: any vulnerability fails the check; unmaintained or yanked crates too.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # curve25519-dalek 4.x, AVX-512 backend only. In 4.x that backend is selected only when the crate is built by a
+    # nightly compiler (or RUSTC_BOOTSTRAP=1) on x86_64. Android and iOS build on stable for ARM and x86 and are not
+    # affected. The Desktop client builds its Rust bundle with RUSTC_BOOTSTRAP=1 (build-std for win7 targets): it must
+    # pass --cfg curve25519_dalek_backend="serial", which TGHub's integration does. Revisit when ed25519-dalek moves to
+    # curve25519-dalek 5 with the fix.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; not compiled in our builds (see comment)" },
+]
+
+[licenses]
+allow = ["MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "CC0-1.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

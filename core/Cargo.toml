@@ -1,0 +1,16 @@
+[package]
+name = "tghub-sync-core"
+description = "Client core of TGHub Sync: end-to-end encrypted sync of TGHub's local data between one account's devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hkdf.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+zeroize.workspace = true

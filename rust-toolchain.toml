@@ -1,0 +1,3 @@
+# The same toolchain as the Android Rust bundle that links this crate (TMessagesProj/jni/rust-bundle).
+[toolchain]
+channel = "1.99.1"
