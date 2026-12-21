@@ -9,12 +9,13 @@ all-features = true
 unmaintained = "all"
 yanked = "deny"
 ignore = [
-    # curve25519-dalek 4.x, AVX-512 backend only. In 4.x that backend is selected only when the crate is built by a
-    # nightly compiler (or RUSTC_BOOTSTRAP=1) on x86_64. Android and iOS build on stable for ARM and x86 and are not
-    # affected. The Desktop client builds its Rust bundle with RUSTC_BOOTSTRAP=1 (build-std for win7 targets): it must
-    # pass --cfg curve25519_dalek_backend="serial", which TGHub's integration does. Revisit when ed25519-dalek moves to
-    # curve25519-dalek 5 with the fix.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; not compiled in our builds (see comment)" },
+    # curve25519-dalek 4.1.3, AVX-512 backend only. In 4.x that code is compiled only with cfg `nightly`, which the
+    # crate's build script sets when `rustc -vV` reports the nightly channel (RUSTC_BOOTSTRAP does not change that),
+    # and only on x86_64. Every client builds with a pinned stable rustc: Android 1.99.1 (rust-bundle), Desktop 1.96.1
+    # (prepare.py), iOS 1.98.1 (MODULE.bazel). Checked on the built archives: no curve25519_dalek AVX-512 symbols, only
+    # AVX2 (unaffected). The Android bundle script fails the build if such symbols ever appear. Revisit when
+    # ed25519-dalek moves to a fixed curve25519-dalek.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; never compiled with stable rustc, checked on the built archives" },
 ]
 
 [licenses]
