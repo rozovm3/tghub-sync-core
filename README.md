@@ -15,13 +15,15 @@ server addresses, keys or tokens.
 
 ## Status
 
-Stage 0.5: integration check. The ABI has the version and a known-answer self-test of HKDF-SHA-256,
-XChaCha20-Poly1305 and Ed25519. The protocol comes in later stages.
+The C ABI (stage 0.5, integration check) has the version and a known-answer self-test of HKDF-SHA-256,
+XChaCha20-Poly1305 and Ed25519. In the Rust library, not yet exposed to the clients: key derivation, the signed
+chain of devices and the encrypted per-device logs. The protocol has had no independent review yet and may change.
 
 ## Building and checking
 
 ```
 cargo test
+cargo clippy --all-targets -- -D warnings
 cargo deny check
 cargo build --release -p tghub-sync-ffi --target <target>
 ```

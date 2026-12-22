@@ -22,3 +22,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# Tests spend their time in signatures: optimize the dependencies even there.
+[profile.dev.package."*"]
+opt-level = 3
