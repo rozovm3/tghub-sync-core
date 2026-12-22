@@ -1,8 +1,13 @@
 //! What clients and the server say to each other (specification, 6.5). Both link this module, so there is one definition.
 //!
-//! Every call is an HTTPS `POST` to [`PATH`] with one encoded [`Request`]; the answer is one encoded [`Response`]. The
-//! token travels inside the body, because addresses and headers end up in logs. HTTP statuses are for proxies and
-//! people: a client reads the body, and takes anything that is not a [`Response`] for a server out of reach.
+//! Every call is an HTTPS `POST` to [`PATH`] with one encoded [`Message`]; the answer is one encoded [`Reply`]. HTTP
+//! statuses are for proxies and people: a client reads the body, and takes anything that is not a [`Reply`] for a
+//! server out of reach.
+//!
+//! [`Message::Hello`] is asked and answered in the clear, and the answer is signed. Everything else is encrypted on a
+//! [`Channel`] to the key the server names there, because a signature does not stop somebody who sits in the middle
+//! with a certificate the device trusts (an antivirus, an employer, a stolen certificate): it passes the login on and
+//! has the session. This way it sees sizes and times, as the network does.
 //!
 //! Every call may be repeated when its answer was lost, unless it says otherwise.
 //!
@@ -14,8 +19,11 @@ use alloc::vec::Vec;
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::{Hash, Id};
 use crate::codec::{Codec, code, structure, variants};
-use crate::crypto::{ed25519_public, ed25519_sign, ed25519_verify, sha256};
-use crate::keys::Scope;
+use crate::crypto::{
+    self, ed25519_public, ed25519_sign, ed25519_verify, open_secret, seal_secret, sha256, x25519_public,
+    xchacha_open, xchacha_seal,
+};
+use crate::keys::{PREFIX, Scope, Secret, derive};
 use crate::media::WRAPPED;
 
 pub const PATH: &str = "/v1";
@@ -23,7 +31,7 @@ pub const CONTENT_TYPE: &str = "application/cbor";
 /// Of [`Statement::version`]. Another one: this client is too old for the server, or the server for it.
 pub const VERSION: u32 = 1;
 
-/// Longest encoded request.
+/// Longest encoded [`Message`].
 pub const MAX_REQUEST: usize = 2 * 1024 * 1024 + 64 * 1024;
 /// Most envelopes, and their bytes, in one [`Append`]. An answer to [`Wait`] keeps to the same bytes.
 pub const MAX_ENVELOPES: usize = 1000;
@@ -39,8 +47,10 @@ pub const MAX_SLOT_MESSAGE: usize = 16 * 1024;
 const STATEMENT_DOMAIN: &[u8] = b"tghub-sync/v1/server-auth";
 const LOGIN_DOMAIN: &[u8] = b"tghub-sync/v1/auth";
 const MEMBER_DOMAIN: &[u8] = b"tghub-sync/v1/member";
+const CHANNEL_DOMAIN: &[u8] = b"tghub-sync/v1/channel/";
 
-pub type Token = [u8; 32];
+/// Names one side of a pairing slot.
+pub type Ticket = [u8; 32];
 
 fn domain(domain: &[u8], write: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::new();
@@ -68,26 +78,139 @@ macro_rules! message {
     )+ };
 }
 
-message! { Request Response Statement }
+message! { Message Reply Call Response Statement }
+
+// ---------------------------------------------------------------- the channel
+
+variants! {
+    /// A request on the wire.
+    Message {
+        /// Fresh random bytes. Answer: [`Reply::Hello`].
+        Hello([u8; 32]) = 0,
+        Sealed(Sealed) = 1,
+    }
+}
+
+variants! {
+    /// An answer on the wire.
+    Reply {
+        Hello(Hello) = 0,
+        /// For [`Channel::open_reply`].
+        Sealed(Sealed) = 1,
+        /// The request was not even opened. Nobody has signed this: at most, log in again or try later.
+        Failed(Failure) = 2,
+    }
+}
+
+variants! {
+    #[derive(Copy)]
+    Key {
+        /// The channel's secret, sealed to [`Statement::seal`]: before the login, and with it.
+        New([u8; 80]) = 0,
+        /// After the login the server knows the channel.
+        Known(Id) = 1,
+    }
+}
 
 structure! {
-    Request {
-        /// Of [`Session`]; `None` for the calls that need none.
-        token: Option<Token>,
-        call: Call,
-    }
+    Sealed { key: Key, nonce: [u8; 24], body: Vec<u8>, }
 }
 
 variants! {
     Response { Done(Answer) = 0, Failed(Failure) = 1, }
 }
 
+/// Both directions between one client and the server: a fresh secret sealed to the server's key, and
+/// XChaCha20-Poly1305 with a key for each direction. [`Login`] makes the session: from then on the server knows whose
+/// channel this is, for as long as it says.
+///
+/// Who takes down the traffic and later steals the server's key can read it: records and files are encrypted for the
+/// devices in any case, and TLS is still outside.
+#[derive(Clone)]
+pub struct Channel {
+    id: Id,
+    key: Key,
+    ask: Secret,
+    answer: Secret,
+}
+
+impl Channel {
+    fn derive(secret: &[u8; 32], key: Key) -> Self {
+        let sub = |name: &str| derive(secret, &[PREFIX, "channel/", name].concat());
+        Self { id: *derive(secret, &[PREFIX, "channel/id"].concat()), key, ask: sub("ask"), answer: sub("answer") }
+    }
+
+    /// A client's new channel. `server`: [`Statement::seal`]; `secret` and `entropy`: fresh random bytes.
+    pub fn new(server: &[u8; 32], secret: &[u8; 32], entropy: &[u8; 32]) -> Result<Self, crypto::Error> {
+        Ok(Self::derive(secret, Key::New(seal_secret(server, entropy, secret)?)))
+    }
+
+    /// The server's side of a [`Key::New`]. `seed`: of the key that signs [`Hello`].
+    pub fn accept(seed: &[u8; 32], key: Key) -> Result<Self, crypto::Error> {
+        let Key::New(sealed) = key else { return Err(crypto::Error::Aead) };
+        Ok(Self::derive(&*open_secret(&seal_key(seed), &sealed)?, key))
+    }
+
+    /// What the server remembers it by.
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    /// After [`Answer::Session`]: the secret need not be sent any more.
+    pub fn logged_in(&mut self) {
+        self.key = Key::Known(self.id);
+    }
+
+    /// A request; `nonce`: fresh random bytes, for a repetition too. It is needed again to open the reply.
+    pub fn seal(&self, nonce: [u8; 24], call: &Call) -> Result<Vec<u8>, crypto::Error> {
+        let body = xchacha_seal(&self.ask, &nonce, &bound(b"ask", &self.id, &[]), &call.encode())?;
+        Ok(Message::Sealed(Sealed { key: self.key, nonce, body }).encode())
+    }
+
+    /// The server opens a request. It must refuse a nonce it has seen on this channel.
+    pub fn open(&self, sealed: &Sealed) -> Result<Vec<u8>, crypto::Error> {
+        xchacha_open(&self.ask, &sealed.nonce, &bound(b"ask", &self.id, &[]), &sealed.body)
+    }
+
+    /// The server's answer to the request with the nonce `asked`; `nonce`: fresh random bytes.
+    pub fn seal_reply(
+        &self,
+        asked: &[u8; 24],
+        nonce: [u8; 24],
+        response: &Response,
+    ) -> Result<Reply, crypto::Error> {
+        let body = xchacha_seal(&self.answer, &nonce, &bound(b"answer", &self.id, asked), &response.encode())?;
+        Ok(Reply::Sealed(Sealed { key: Key::Known(self.id), nonce, body }))
+    }
+
+    /// The answer to the request with the nonce `asked`. `None`: nothing the server has said to it.
+    pub fn open_reply(&self, asked: &[u8; 24], sealed: &Sealed) -> Option<Response> {
+        let bound = bound(b"answer", &self.id, asked);
+        Response::decode(&xchacha_open(&self.answer, &sealed.nonce, &bound, &sealed.body).ok()?).ok()
+    }
+}
+
+/// An answer opens only as the answer to its own request.
+fn bound(direction: &[u8], id: &Id, asked: &[u8]) -> Vec<u8> {
+    [CHANNEL_DOMAIN, direction, id, asked].concat()
+}
+
+/// The X25519 secret key of a server.
+fn seal_key(seed: &[u8; 32]) -> Secret {
+    derive(seed, &[PREFIX, "server/box"].concat())
+}
+
+/// For [`Statement::seal`].
+pub fn seal_public(seed: &[u8; 32]) -> [u8; 32] {
+    x25519_public(&seal_key(seed))
+}
+
+// ---------------------------------------------------------------- calls and answers
+
 variants! {
     Call {
-        // Without a token.
-        /// Fresh random bytes. Answer: [`Answer::Hello`].
-        Hello([u8; 32]) = 0,
-        /// Answer: [`Answer::Session`].
+        // Without a session.
+        /// Answer: [`Answer::Session`]. The channel it comes on becomes the session.
         Login(Login) = 1,
         /// By invitation, or a further account of the same person. Answer: [`Answer::Done`]; then log in.
         NewSpace(NewSpace) = 2,
@@ -99,9 +222,9 @@ variants! {
         /// Answer: [`Answer::Message`].
         ReceiveSlot(ReceiveSlot) = 5,
         /// Drops the slot for both sides. Answer: [`Answer::Done`].
-        CloseSlot(Token) = 6,
+        CloseSlot(Ticket) = 6,
 
-        // With a token. These four are open to a device before [`Call::Confirm`]; the first two also to a recovery key.
+        // In a session. These four are open to a device before [`Call::Confirm`]; the first two also to a recovery key.
         /// Links from this number on. Answer: [`Answer::Links`].
         Links(u64) = 10,
         /// A signed link. Answer: [`Answer::Head`].
@@ -152,7 +275,6 @@ variants! {
 variants! {
     Answer {
         Done(()) = 0,
-        Hello(Hello) = 1,
         Session(Session) = 2,
         Slot(Slot) = 3,
         /// `None`: nothing has come in the time given.
@@ -208,7 +330,7 @@ variants! {
         Maintenance(u32) = 16,
         /// The outcome is unknown: repeat.
         Internal(()) = 17,
-        /// The generation has changed since [`Call::Hello`]: say hello again.
+        /// The generation has changed since [`Message::Hello`]: say hello again.
         GenerationChanged(()) = 18,
     }
 }
@@ -244,10 +366,12 @@ structure! {
     Statement {
         /// The first field, whatever may follow in later versions.
         version: u32,
-        /// The nonce of [`Call::Hello`].
+        /// The nonce of [`Message::Hello`].
         nonce: [u8; 32],
         /// To sign in [`Login`] or [`NewSpace`], once, within two minutes.
         challenge: [u8; 32],
+        /// X25519 key for a [`Channel`].
+        seal: [u8; 32],
         /// Milliseconds.
         at: u64,
         /// Random; another one after the server was restored from a backup.
@@ -320,7 +444,6 @@ impl Login {
 
 structure! {
     Session {
-        token: Token,
         /// Seconds.
         expires_in: u32,
         /// For a recovery key: the space it belongs to.
@@ -377,13 +500,13 @@ structure! {
         /// The first three digits of the code, 0-999.
         slot: u32,
         /// Names this side in the calls that follow.
-        ticket: Token,
+        ticket: Ticket,
     }
 }
 
 structure! {
     SendSlot {
-        ticket: Token,
+        ticket: Ticket,
         /// The messages of this side are numbered from 0.
         index: u32,
         message: Vec<u8>,
@@ -392,7 +515,7 @@ structure! {
 
 structure! {
     ReceiveSlot {
-        ticket: Token,
+        ticket: Ticket,
         /// Which message of the other side.
         index: u32,
         /// How long to wait for it, in seconds.

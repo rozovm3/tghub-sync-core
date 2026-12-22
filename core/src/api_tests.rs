@@ -8,6 +8,7 @@ fn statement() -> Statement {
         version: VERSION,
         nonce: [1; 32],
         challenge: [2; 32],
+        seal: seal_public(&SEED),
         at: 1_800_000_000_000,
         generation: [3; 16],
         restored_from: None,
@@ -63,15 +64,55 @@ fn a_new_space_is_signed_whole() {
     }
 }
 
+fn channel() -> Channel {
+    Channel::new(&seal_public(&SEED), &[4; 32], &[5; 32]).unwrap()
+}
+
+fn sealed(message: &[u8]) -> Sealed {
+    match Message::decode(message) {
+        Ok(Message::Sealed(sealed)) => sealed,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn only_the_two_ends_of_a_channel_can_read() {
+    let mut client = channel();
+    let request = sealed(&client.seal([1; 24], &Call::Usage(())).unwrap());
+    let server = Channel::accept(&SEED, request.key).unwrap();
+    assert_eq!(server.id(), client.id());
+    assert_eq!(server.open(&request), Ok(Call::Usage(()).encode()));
+    assert!(Channel::accept(&[0; 32], request.key).is_err());
+
+    let response = Response::Done(Answer::Done(()));
+    let Reply::Sealed(reply) = server.seal_reply(&[1; 24], [2; 24], &response).unwrap() else { panic!() };
+    assert_eq!(client.open_reply(&[1; 24], &reply), Some(response));
+    // An answer belongs to its request, and is no request itself, nor the other way round.
+    assert_eq!(client.open_reply(&[3; 24], &reply), None);
+    assert!(server.open(&reply).is_err());
+    assert_eq!(client.open_reply(&[1; 24], &request), None);
+    let mut changed = request.clone();
+    changed.nonce[0] ^= 1;
+    assert!(server.open(&changed).is_err());
+    let other = Channel::new(&seal_public(&SEED), &[6; 32], &[5; 32]).unwrap();
+    assert!(other.open(&request).is_err());
+
+    // After the login only the name of the channel is sent.
+    client.logged_in();
+    let request = sealed(&client.seal([7; 24], &Call::Usage(())).unwrap());
+    assert_eq!(request.key, Key::Known(server.id()));
+    assert!(server.open(&request).is_ok());
+    assert!(Channel::accept(&SEED, request.key).is_err());
+}
+
 fn round_trip(call: Call) {
-    let request = Request { token: Some([1; 32]), call };
-    let bytes = request.encode();
-    assert_eq!(Request::decode(&bytes).as_ref(), Ok(&request));
+    let bytes = call.encode();
+    assert_eq!(Call::decode(&bytes).as_ref(), Ok(&call));
     // Cut anywhere or followed by anything it is refused, without a panic.
     for len in 0..bytes.len().min(400) {
-        assert!(Request::decode(&bytes[..len]).is_err());
+        assert!(Call::decode(&bytes[..len]).is_err());
     }
-    assert!(Request::decode(&[&bytes[..], &[0]].concat()).is_err());
+    assert!(Call::decode(&[&bytes[..], &[0]].concat()).is_err());
 }
 
 #[test]
@@ -80,7 +121,6 @@ fn requests() {
     let key = FileKey { epoch: 1, wrapped: [2; WRAPPED] };
     let login = Login::sign(&SERVER, [3; 32], Who::Recovery([1; 16]), &SEED);
     for call in [
-        Call::Hello([1; 32]),
         Call::Login(login),
         Call::NewSpace(NewSpace::sign(&SERVER, [3; 32], None, vec![5; 30], &SEED)),
         Call::SendSlot(SendSlot { ticket: [1; 32], index: 0, message: vec![1; 40] }),
@@ -101,7 +141,7 @@ fn requests() {
         round_trip(call);
     }
     // A call of a later version.
-    assert_eq!(Request::decode(&[0x82, 0xf6, 0x82, 0x18, 0x63, 0x80]), Err(Malformed));
+    assert_eq!(Call::decode(&[0x82, 0x18, 0x63, 0x80]), Err(Malformed));
 }
 
 /// The largest calls fit into a request.
@@ -119,6 +159,6 @@ fn limits() {
         pin: vec![[1; 16]; MAX_IDS],
     };
     for call in [Call::PutPart(part), Call::Keep(live), Call::Append(append)] {
-        assert!(Request { token: Some([1; 32]), call }.encode().len() <= MAX_REQUEST);
+        assert!(channel().seal([1; 24], &call).unwrap().len() <= MAX_REQUEST);
     }
 }
