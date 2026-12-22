@@ -11,6 +11,8 @@ use crate::cbor::{Malformed, Reader, Writer};
 use crate::crypto::sha256;
 
 const VERSION: u64 = 1;
+/// Longest [`Media::preview`] and [`Media::waveform`].
+const MAX_PREVIEW: usize = 2048;
 /// Telegram's service chat, where login codes arrive: never saved, never synchronised.
 const SERVICE_CHAT: u64 = 777_000;
 
@@ -66,6 +68,15 @@ impl<const N: usize> Codec for [u8; N] {
     }
     fn read(r: &mut Reader) -> Result<Self, Malformed> {
         r.fixed()
+    }
+}
+
+impl Codec for Vec<u8> {
+    fn write(&self, w: &mut Writer) {
+        w.bytes(self);
+    }
+    fn read(r: &mut Reader) -> Result<Self, Malformed> {
+        Ok(r.bytes()?.into())
     }
 }
 
@@ -277,8 +288,8 @@ code! {
 }
 
 structure! {
-    /// What is known of a file without the file. Its bytes travel separately, found by their contents: ids and
-    /// references of Telegram expire or are lost in local copies.
+    /// What is known of a file without the file. Its bytes travel separately, see [`File`]: ids and references of
+    /// Telegram expire or are lost in local copies.
     Media {
         kind: MediaKind,
         size: u64,
@@ -290,6 +301,16 @@ structure! {
         title: Option<String>,
         performer: Option<String>,
         spoiler: bool,
+        /// The tiny picture that comes inside Telegram's messages, as it came (`photoStrippedSize`).
+        preview: Option<Vec<u8>>,
+        /// Of a voice message, as it came.
+        waveform: Option<Vec<u8>>,
+    }
+}
+
+impl Media {
+    fn valid(&self) -> bool {
+        [&self.preview, &self.waveform].into_iter().flatten().all(|bytes| bytes.len() <= MAX_PREVIEW)
     }
 }
 
@@ -527,6 +548,40 @@ structure! {
     }
 }
 
+variants! {
+    /// Whose media a file is: of the copy of a message or of one of its replaced versions.
+    Target { Copy(MsgKey) = 0, Version(VersionKey) = 1, }
+}
+
+impl Target {
+    pub fn message(&self) -> &MsgKey {
+        match self {
+            Self::Copy(key) => key,
+            Self::Version(key) => &key.message,
+        }
+    }
+}
+
+structure! {
+    /// The file of a message's media is on the server. Its key is not here but beside the file ([`crate::media`]), so
+    /// that a device gets only the keys of the files it opens.
+    File {
+        target: Target,
+        /// Several messages with the same file may name the same one.
+        blob: [u8; 16],
+        /// In bytes. The encrypted file may have more behind it, to be cut off.
+        size: u64,
+        /// SHA-256 of the file: finds one that is there already, and proves that what was fetched is it.
+        content: [u8; 32],
+    }
+}
+
+structure! {
+    /// Files removed from the server only: devices keep what they have, but do not upload it again by themselves. An
+    /// upload that is asked for gets a new id.
+    Evict { blobs: Vec<[u8; 16]>, }
+}
+
 structure! {
     /// The author has written a snapshot of the scope this record is in: see [`crate::snapshot`].
     Announcement {
@@ -547,6 +602,8 @@ variants! {
         Seen(Seen) = 6,
         Change(Change) = 7,
         Snapshot(Announcement) = 8,
+        File(File) = 9,
+        Evict(Evict) = 10,
     }
 }
 
@@ -561,21 +618,27 @@ impl Body {
             Self::OwnClear(clear) => &clear.peer,
             Self::Seen(seen) => &seen.peer,
             Self::Change(Change { key: SettingKey::Exception(exception), .. }) => &exception.peer,
-            Self::Change(_) | Self::Snapshot(_) => return None,
+            Self::File(file) => &file.target.message().peer,
+            Self::Change(_) | Self::Snapshot(_) | Self::Evict(_) => return None,
         })
     }
 
     /// What the types alone do not say.
     pub(crate) fn valid(&self) -> bool {
+        let media = |media: &Option<Media>| media.as_ref().is_none_or(Media::valid);
         let sorted = |ids: &[u32]| ids.is_sorted_by(|a, b| a < b) && ids.first() != Some(&0);
         let served = self.peer().is_some_and(|peer| peer.kind == PeerKind::User && peer.id == SERVICE_CHAT);
         !served
             && match self {
                 Self::Copy(Copy { key, flags, content, .. }) => {
                     let quote = content.reply.as_ref().and_then(|reply| reply.quote.as_ref());
-                    key.id > 0 && flags & !flags::ALL == 0 && content.text.valid() && quote.is_none_or(Text::valid)
+                    key.id > 0
+                        && flags & !flags::ALL == 0
+                        && content.text.valid()
+                        && quote.is_none_or(Text::valid)
+                        && media(&content.media)
                 }
-                Self::Version(version) => version.message.id > 0 && version.text.valid(),
+                Self::Version(version) => version.message.id > 0 && version.text.valid() && media(&version.media),
                 Self::EraseMessages(erase) => sorted(&erase.ids),
                 Self::EraseVersions(erase) => {
                     erase.keys.is_sorted_by(|a, b| a < b)
@@ -585,6 +648,8 @@ impl Body {
                 Self::OwnClear(clear) => clear.max_id > 0,
                 Self::Seen(seen) => seen.id > 0 && seen.root != Some(0),
                 Self::Snapshot(_) => true,
+                Self::File(file) => file.target.message().id > 0 && file.size > 0,
+                Self::Evict(evict) => !evict.blobs.is_empty() && evict.blobs.is_sorted_by(|a, b| a < b),
                 Self::Change(change) => {
                     // Whoever has seen a change dates its own later. So nobody can claim to have seen the future and
                     // cancel changes that are still to come.

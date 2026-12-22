@@ -11,6 +11,16 @@ pub const PART: usize = 1024 * 1024;
 /// What encryption adds to a part.
 pub const TAG: usize = 16;
 
+/// How many parts a file of `size` bytes has; an empty one has one as well.
+pub fn parts(size: u64) -> u64 {
+    size.div_ceil(PART as u64).max(1)
+}
+
+/// The size of an encrypted file.
+pub fn sealed_size(size: u64) -> u64 {
+    size + parts(size) * TAG as u64
+}
+
 const DIGEST_DOMAIN: &[u8] = b"tghub-sync/v1/blob";
 
 /// Encrypts part `index`, counted from 0. A key is for one file, written once: a file that has changed needs a new
@@ -68,6 +78,14 @@ mod tests {
         assert_eq!(open(&key, context, 1, false, &second), Err(Error::Length));
         assert_eq!(seal(&key, context, 0, false, b"short"), Err(Error::Length));
         assert_eq!(seal(&key, context, 0, true, &vec![0; PART + 1]), Err(Error::Length));
+    }
+
+    #[test]
+    fn sizes() {
+        let part = PART as u64;
+        let count = [0, 1, part - 1, part, part + 1, 2 * part].map(parts);
+        assert_eq!(count, [1, 1, 1, 1, 2, 2]);
+        assert_eq!(sealed_size(part + 3), part + 3 + 32);
     }
 
     // Fixes the construction: the nonce is 19 zeros, the number of the part and whether it is the last.

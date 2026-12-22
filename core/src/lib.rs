@@ -3,8 +3,8 @@
 //! What is here: thin wrappers over audited primitives with a known-answer self-test ([`crypto`], [`selftest`]), the
 //! key hierarchy ([`keys`]), the signed chain of devices ([`chain`]), the encrypted per-device logs ([`envelope`]) and
 //! connecting a device by a short code ([`pairing`]), what the logs carry ([`record`]), how it merges ([`merge`]), encrypted
-//! files ([`blob`]) and the state in one of them, for whoever comes when old records are gone ([`snapshot`]).
-//! Still to come: media files, the C ABI for all of it.
+//! files ([`blob`]), the keys of media files ([`media`]) and the state in one of them, for whoever comes when old records are gone ([`snapshot`]).
+//! Still to come: reports of devices, terms of keeping, the C ABI for all of it.
 //! No primitive is implemented here. The crate has no clock, no randomness and no input or output: the caller
 //! passes Telegram's time and fresh random bytes in.
 
@@ -19,6 +19,7 @@ pub mod chain;
 pub mod crypto;
 pub mod envelope;
 pub mod keys;
+pub mod media;
 pub mod merge;
 pub mod pairing;
 pub mod record;

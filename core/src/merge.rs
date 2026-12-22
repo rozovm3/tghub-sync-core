@@ -7,6 +7,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::Id;
@@ -132,6 +133,9 @@ pub struct State {
     versions_erased_until: BTreeMap<Peer, u32>,
     media_erased_until: BTreeMap<(Peer, MediaKind), u32>,
     cleared: BTreeSet<OwnClear>,
+    /// Uploads of each target, usually one: devices that were apart may have uploaded the same twice.
+    files: BTreeMap<Target, BTreeMap<Id, File>>,
+    evicted: BTreeSet<Id>,
     seen: BTreeMap<(Peer, Option<u32>), u32>,
     settings: BTreeMap<SettingKey, Register>,
     waiting: Vec<(Id, Body)>,
@@ -151,6 +155,8 @@ impl PartialEq for State {
             && self.versions_erased_until == other.versions_erased_until
             && self.media_erased_until == other.media_erased_until
             && self.cleared == other.cleared
+            && self.files == other.files
+            && self.evicted == other.evicted
             && self.seen == other.seen
             && self.settings == other.settings
     }
@@ -211,7 +217,7 @@ impl State {
                 for id in erase.ids {
                     let key = MsgKey { peer: erase.peer, id };
                     if !self.dead.contains(&key) {
-                        self.dead_media.insert(key);
+                        self.kill_media(key);
                     }
                 }
                 if let Some(until) = erase.until {
@@ -231,6 +237,8 @@ impl State {
                 self.clock = self.clock.max(change.stamp);
                 self.settings.entry(change.key.clone()).or_default().add(author, &change);
             }
+            Body::File(file) => self.file(file),
+            Body::Evict(evict) => self.evicted.extend(evict.blobs),
             // Concerns only a device that starts from it.
             Body::Snapshot(_) => {}
         }
@@ -276,7 +284,7 @@ impl State {
         }
         let until = |kind: &MediaKind| self.media_erased_until.get(&(key.peer, *kind));
         if item.kinds.iter().any(|kind| until(kind).is_some_and(|until| item.captured <= *until)) {
-            self.dead_media.insert(key);
+            self.kill_media(key);
         }
     }
 
@@ -309,10 +317,39 @@ impl State {
         VersionKey { message, date: 0, text: [0; 16] }..=VersionKey { message, date: u32::MAX, text: [255; 16] }
     }
 
+    fn file(&mut self, file: File) {
+        let message = file.target.message();
+        let version = matches!(&file.target, Target::Version(key) if self.dead_versions.contains(key));
+        if self.dead.contains(message) || self.dead_media.contains(message) || version {
+            return;
+        }
+        let uploads = self.files.entry(file.target.clone()).or_default();
+        let known = uploads.entry(file.blob).or_insert_with(|| file.clone());
+        if file > *known {
+            *known = file;
+        }
+    }
+
+    fn drop_files(&mut self, message: MsgKey) {
+        self.files.remove(&Target::Copy(message));
+        let versions = Self::versions_of(message);
+        let versions = Target::Version(*versions.start())..=Target::Version(*versions.end());
+        for target in self.files.range(versions).map(|(target, _)| target.clone()).collect::<Vec<_>>() {
+            self.files.remove(&target);
+        }
+    }
+
+    fn kill_media(&mut self, key: MsgKey) {
+        if self.dead_media.insert(key) {
+            self.drop_files(key);
+        }
+    }
+
     fn kill(&mut self, key: MsgKey) {
         if self.dead.insert(key) {
             self.items.remove(&key);
             self.dead_media.remove(&key);
+            self.drop_files(key);
             let versions = Self::versions_of(key);
             for version in self.versions.range(versions.clone()).map(|(key, _)| *key).collect::<Vec<_>>() {
                 self.versions.remove(&version);
@@ -325,6 +362,7 @@ impl State {
 
     fn kill_version(&mut self, key: VersionKey) {
         self.versions.remove(&key);
+        self.files.remove(&Target::Version(key));
         if !self.dead.contains(&key.message) {
             self.dead_versions.insert(key);
         }
@@ -366,6 +404,13 @@ impl State {
             [Some(Entry::Record(copy)), kinds].into_iter().flatten()
         });
         let versions = self.versions.values().cloned().map(Body::Version);
+        let files = self.files.values().flat_map(|uploads| uploads.values().cloned().map(Body::File));
+        let mut evicted = self.evicted.iter().copied();
+        let evicted = core::iter::from_fn(move || {
+            let blobs: Vec<_> = evicted.by_ref().take(GROUP).collect();
+            (!blobs.is_empty()).then_some(Body::Evict(Evict { blobs }))
+        });
+        let versions = versions.chain(files).chain(evicted);
         let settings = self.settings.iter().flat_map(|(key, register)| register.changes(key));
         let waiting =
             self.waiting.iter().cloned().map(|(author, body)| Entry::Authored(Authored { author, body }));
@@ -412,6 +457,40 @@ impl State {
 
     pub fn is_media_erased(&self, key: &MsgKey) -> bool {
         self.dead_media.contains(key)
+    }
+
+    /// The file of a target and whether it is on the server. If not, it has been evicted: do not upload it again
+    /// unless asked. `None`: never uploaded, or there is nothing to show it with.
+    ///
+    /// Of several uploads the largest is taken, then the one with the smallest id, on every device the same.
+    pub fn file_of(&self, target: &Target) -> Option<(&File, bool)> {
+        let present = match target {
+            Target::Copy(key) => self.item(key).is_some(),
+            Target::Version(key) => self.versions.get(key).is_some_and(|version| {
+                let kind = version.media.as_ref().map(|media| media.kind);
+                let until = kind.and_then(|kind| self.media_erased_until.get(&(key.message.peer, kind)));
+                until.is_none_or(|until| version.captured > *until)
+            }),
+        };
+        let uploads = present.then(|| self.files.get(target)).flatten()?;
+        let stored = |file: &File| !self.evicted.contains(&file.blob);
+        let best = uploads.values().max_by_key(|file| (stored(file), file.size, Reverse(file.blob)))?;
+        Some((best, stored(best)))
+    }
+
+    /// Files the server must keep; all others may be deleted from it. Before erasing or evicting, the files that will
+    /// not be in this list afterwards are the ones to delete. Only a device that has read every log may tell the server
+    /// that the rest is garbage.
+    pub fn stored_blobs(&self) -> BTreeSet<Id> {
+        let files = self.files.keys().filter_map(|target| self.file_of(target));
+        files.filter(|(_, stored)| *stored).map(|(file, _)| file.blob).collect()
+    }
+
+    /// A file on the server with this SHA-256, to be named again rather than uploaded again.
+    pub fn stored_content(&self, content: &[u8; 32]) -> Option<&File> {
+        let files = self.files.iter().filter(|(_, uploads)| uploads.values().any(|file| file.content == *content));
+        let mut files = files.filter_map(|(target, _)| self.file_of(target));
+        files.find(|(file, stored)| *stored && file.content == *content).map(|(file, _)| file)
     }
 
     /// Replaced versions of a message, oldest first.

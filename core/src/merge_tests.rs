@@ -51,6 +51,8 @@ fn photo(kind: MediaKind) -> Media {
         title: None,
         performer: None,
         spoiler: false,
+        preview: None,
+        waveform: None,
     }
 }
 
@@ -60,6 +62,10 @@ fn copy(n: u32, captured: u32) -> Body {
 
 fn version(n: u32, date: u32, captured: u32) -> Body {
     Body::Version(Version { message: key(n), date, captured, text: text("old"), media: None })
+}
+
+fn file(target: Target, blob: u8, size: u64) -> File {
+    File { target, blob: [blob; 16], size, content: [size as u8; 32] }
 }
 
 fn erase(ids: &[u32], until: Option<u32>) -> Body {
@@ -151,6 +157,63 @@ fn erased_media_leaves_the_message() {
     assert!(state.item(&key(1)).is_some() && state.is_media_erased(&key(1)));
     let state = all_orders(&[(1, with(100, MediaKind::Photo)), (1, erase(vec![MediaKind::Round]))]);
     assert!(!state.is_media_erased(&key(1)));
+}
+
+#[test]
+fn files_of_messages() {
+    let copied = Target::Copy(key(1));
+    let of = |blob, size| Body::File(file(copied.clone(), blob, size));
+    let blobs = |state: &State| state.stored_blobs().into_iter().map(|id| id[0]).collect::<Vec<_>>();
+    // Two devices that were apart uploaded the same photo, and one of them a poorer one.
+    let state = all_orders(&[(1, copy(1, 100)), (1, of(5, 9)), (2, of(4, 9)), (2, of(3, 8))]);
+    assert_eq!(state.file_of(&copied), Some((&file(copied.clone(), 4, 9), true)));
+    assert_eq!(blobs(&state), [4]);
+    assert_eq!(state.stored_content(&[9; 32]).unwrap().blob, [4; 16]);
+    assert_eq!(state.stored_content(&[8; 32]), None); // it is going to be deleted
+    // The message has not arrived yet, or is gone.
+    assert_eq!(all_orders(&[(1, of(5, 9))]).file_of(&copied), None);
+    let gone = all_orders(&[(1, copy(1, 100)), (1, of(5, 9)), (2, erase(&[1], None))]);
+    assert!(gone.files.is_empty());
+
+    // One file of two messages stays while one of them does.
+    let other = Body::File(file(Target::Copy(key(2)), 5, 9));
+    let both = [(1, copy(1, 100)), (1, copy(2, 100)), (1, of(5, 9)), (2, other), (1, erase(&[1], None))];
+    assert_eq!(blobs(&all_orders(&both)), [5]);
+
+    // Evicted: known, but not on the server; an upload that was asked for brings it back.
+    let evict = Body::Evict(Evict { blobs: vec![[5; 16]] });
+    let evicted = [(1, copy(1, 100)), (1, of(5, 9)), (2, evict.clone())];
+    let state = all_orders(&evicted);
+    assert_eq!(state.file_of(&copied), Some((&file(copied.clone(), 5, 9), false)));
+    assert!(blobs(&state).is_empty() && state.stored_content(&[9; 32]).is_none());
+    let again = all_orders(&[(1, copy(1, 100)), (1, of(5, 9)), (2, evict), (1, of(6, 9))]);
+    assert_eq!(blobs(&again), [6]);
+}
+
+#[test]
+fn files_of_versions() {
+    let media = |date, captured| Version {
+        message: key(1),
+        date,
+        captured,
+        text: text("old"),
+        media: Some(photo(MediaKind::Photo)),
+    };
+    let targets = [media(10, 100), media(20, 300)].map(|version| Target::Version(version.key()));
+    let mut records = vec![(1, Body::Version(media(10, 100))), (1, Body::Version(media(20, 300)))];
+    records.extend((1..).zip(&targets).map(|(blob, target)| (2, Body::File(file(target.clone(), blob, 9)))));
+    let shown = |more: Body| {
+        let state = all_orders(&[&records[..], &[(1, more)]].concat());
+        [&targets[0], &targets[1]].map(|target| state.file_of(target).is_some())
+    };
+    let media =
+        |ids, until| Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds: vec![MediaKind::Photo], until });
+    assert_eq!(shown(copy(1, 400)), [true, true]);
+    assert_eq!(shown(media(vec![], Some(200))), [false, true]);
+    assert_eq!(shown(media(vec![1], None)), [false, false]);
+    let Target::Version(first) = &targets[0] else { unreachable!() };
+    let one = Body::EraseVersions(EraseVersions { peer: PEER, keys: vec![*first], until: None });
+    assert_eq!(shown(one), [false, true]);
 }
 
 #[test]
@@ -256,7 +319,7 @@ impl Dice {
         let entity = Entity { offset: 0, length: 1 + self.roll(3), kind: EntityKind::Bold, id: None, text: None };
         let text = Text::new(words.into(), vec![entity]);
         let media = (self.roll(2) == 0).then(|| photo(kind));
-        match self.roll(12) {
+        match self.roll(15) {
             0..4 => {
                 let views = (self.roll(2) == 0).then(|| self.roll(9));
                 let content = Content { text, media, views, ..content("") };
@@ -272,6 +335,13 @@ impl Dice {
             9 => Body::EraseMedia(EraseMedia { peer, ids: vec![message.id], kinds: vec![kind], until }),
             10 if self.roll(2) == 0 => Body::OwnClear(OwnClear { peer, max_id: message.id, at: captured }),
             10 => Body::Seen(Seen { peer, root: None, id: message.id }),
+            11..13 => {
+                let version = Version { message, date: self.roll(3), captured, text, media };
+                let of_version = self.roll(2) == 0;
+                let target = if of_version { Target::Version(version.key()) } else { Target::Copy(message) };
+                Body::File(file(target, self.roll(6) as u8, 1 + u64::from(self.roll(2))))
+            }
+            13 => Body::Evict(Evict { blobs: vec![[self.roll(6) as u8; 16]] }),
             _ => {
                 let key = match self.roll(3) {
                     0 => SettingKey::Ghost(Ghost::Read),
@@ -399,6 +469,13 @@ fn wrong_records_are_refused() {
     assert_eq!(Text::new("🧹".into(), vec![bold(0, 2), bold(0, 3)]).entities, [bold(0, 2)]); // UTF-16 units
     refused(erase(&[2, 1], None));
     refused(erase(&[0], None));
+    refused(Body::File(file(Target::Copy(key(0)), 1, 1)));
+    refused(Body::File(file(Target::Copy(key(1)), 1, 0)));
+    refused(Body::File(file(Target::Copy(MsgKey { peer: service, id: 1 }), 1, 1)));
+    refused(Body::Evict(Evict { blobs: vec![] }));
+    refused(Body::Evict(Evict { blobs: vec![[2; 16], [1; 16]] }));
+    let large = Media { preview: Some(vec![0; 2049]), ..photo(MediaKind::Photo) };
+    refused(Body::Copy(Copy { content: Content { media: Some(large), ..good.content.clone() }, ..good.clone() }));
 
     let change = State::default().change(id(1), SettingKey::Ghost(Ghost::Read), Value::Number(1), NOW * 1000);
     refused(Body::Change(Change { value: Value::Number(2), ..change.clone() }));
