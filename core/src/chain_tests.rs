@@ -35,7 +35,7 @@ fn recovery(n: u8) -> RecoveryKeys {
 }
 
 fn secret(epoch: u32) -> [u8; 32] {
-    [epoch as u8 + 100; 32]
+    [(epoch as u8).wrapping_add(100); 32]
 }
 
 pub(crate) fn rotation(scope: Scope, epoch: u32, to: &[Party]) -> Rotation {
@@ -43,6 +43,7 @@ pub(crate) fn rotation(scope: Scope, epoch: u32, to: &[Party]) -> Rotation {
         scope,
         epoch,
         commitment: commitment(&secret(epoch), scope, epoch),
+        previous: (epoch > 0).then_some([7; WRAPPED]),
         sealed: to.iter().map(|party| (*party, [9; SEALED])).collect(),
     }
 }
@@ -51,8 +52,8 @@ pub(crate) fn device(n: u8) -> Party {
     Party::Device(id(n))
 }
 
-fn ring(scope: Scope, epochs: u32) -> Vec<RingEntry> {
-    (0..epochs).map(|epoch| RingEntry { scope, epoch, sealed: [8; SEALED] }).collect()
+fn ring(scope: Scope, epoch: u32) -> Vec<RingEntry> {
+    vec![RingEntry { scope, epoch, sealed: [8; SEALED] }]
 }
 
 pub(crate) fn genesis_link(with_recovery: bool) -> Vec<u8> {
@@ -185,7 +186,9 @@ fn session_end_lets_any_connected_device_revoke() {
     // With nobody left in it, a device may start `Sensitive` anew.
     let join = |rotations| Body::ScopeJoin { target: id(2), ring: vec![], rotations };
     assert_eq!(step(&mut chain, START + HOUR, join(vec![]), &[device(2)]), Err(Error::State));
-    let rotations = vec![rotation(Scope::Sensitive, 1, &[device(2)])];
+    let linked = vec![rotation(Scope::Sensitive, 1, &[device(2)])];
+    assert_eq!(step(&mut chain, START + HOUR, join(linked.clone()), &[device(2)]), Err(Error::State)); // it has no old one
+    let rotations = vec![Rotation { previous: None, ..linked[0].clone() }];
     step(&mut chain, START + HOUR, join(rotations), &[device(2)]).unwrap();
     assert_eq!(chain.epoch(Scope::Sensitive), Some(1));
 }
@@ -198,6 +201,8 @@ fn revocation_is_final_and_brings_a_new_epoch() {
         step(&mut chain, now, revoke(3, RevokeReason::User, NO_LOG, rotations), &[device(2)])
     };
     assert_eq!(try_revoke(vec![]), Err(Error::State)); // no new epoch
+    let cut = vec![Rotation { previous: None, ..rotation(Scope::Main, 1, &[device(1)]) }];
+    assert_eq!(try_revoke(cut), Err(Error::State)); // the earlier secrets would be out of reach
     assert_eq!(try_revoke(main_to(0, &[device(1)])), Err(Error::State)); // the old one again
     assert_eq!(try_revoke(main_to(2, &[device(1)])), Err(Error::State)); // one skipped
     assert_eq!(try_revoke(main_to(1, &[device(1), device(3)])), Err(Error::State)); // sealed to the target
@@ -245,12 +250,12 @@ fn rotation_belongs_to_members() {
 fn sensitive_is_joined_by_two_and_left_with_a_new_epoch() {
     let (mut chain, now) = three(false);
     let join = |entries| Body::ScopeJoin { target: id(2), ring: entries, rotations: vec![] };
-    let full = || ring(Scope::Sensitive, 1);
+    let full = || ring(Scope::Sensitive, 0);
     assert_eq!(step(&mut chain, now, join(full()), &[device(2)]), Err(Error::Unauthorized)); // alone
     assert_eq!(step(&mut chain, now, join(full()), &[device(1)]), Err(Error::Unauthorized)); // without consent
     assert_eq!(step(&mut chain, now, join(full()), &[device(3), device(2)]), Err(Error::Unauthorized));
-    assert_eq!(step(&mut chain, now, join(ring(Scope::Main, 1)), &[device(1), device(2)]), Err(Error::State));
-    assert_eq!(step(&mut chain, now, join(ring(Scope::Sensitive, 2)), &[device(1), device(2)]), Err(Error::State));
+    assert_eq!(step(&mut chain, now, join(ring(Scope::Main, 0)), &[device(1), device(2)]), Err(Error::State));
+    assert_eq!(step(&mut chain, now, join(ring(Scope::Sensitive, 1)), &[device(1), device(2)]), Err(Error::State));
     step(&mut chain, now, join(full()), &[device(1), device(2)]).unwrap();
     assert!(chain.is_member(&id(2), Scope::Sensitive));
 
@@ -292,9 +297,42 @@ fn recovery_key_takes_the_space_back() {
 }
 
 #[test]
+fn the_number_of_devices_is_limited_but_a_reset_still_works() {
+    let mut chain = genesis(true);
+    for n in 2..=MAX_DEVICES as u8 {
+        add(&mut chain, START, n, device(1)).unwrap();
+    }
+    assert_eq!(add(&mut chain, START, 100, device(1)), Err(Error::State));
+    let to = [device(100), Party::Recovery];
+    let body = Body::Reset {
+        device: keys(100),
+        logs: (1..=MAX_DEVICES as u8).map(|n| (id(n), NO_LOG)).collect(),
+        rotations: vec![rotation(Scope::Main, 1, &to), rotation(Scope::Sensitive, 1, &to)],
+    };
+    step(&mut chain, START, body, &[Party::Recovery]).unwrap();
+    add(&mut chain, START, 101, device(100)).unwrap();
+}
+
+#[test]
+fn the_largest_link_fits() {
+    let to: Vec<_> = (0..MAX_DEVICES as u8).map(device).chain([Party::Recovery]).collect();
+    let rotations = Scope::ALL.map(|scope| rotation(scope, u32::MAX, &to)).to_vec();
+    let mut keys = keys(1);
+    keys.session.device_model = "x".repeat(MAX_TEXT);
+    keys.session.platform = "x".repeat(MAX_TEXT);
+    let log = LogHead { seq: u64::MAX, hash: [1; 32] };
+    let logs = (0..MAX_DEVICES as u8).map(|n| (id(n), log)).collect();
+    let body = Body::Reset { device: keys, logs, rotations };
+    let link = Link { seq: u64::MAX, prev: [1; 32], at: u64::MAX, body };
+    let bytes = link.sign(&[(Party::Recovery, &seed(RECOVERY))]);
+    assert!(bytes.len() <= MAX_LINK, "{}", bytes.len());
+    assert!(Signed::read(&bytes).is_ok_and(|signed| signed.link == link));
+}
+
+#[test]
 fn one_device_does_not_replace_the_recovery_key() {
     let (mut chain, now) = three(true);
-    let set = || Body::SetRecovery { recovery: Some(recovery(201)), ring: ring(Scope::Main, 1) };
+    let set = || Body::SetRecovery { recovery: Some(recovery(201)), ring: ring(Scope::Main, 0) };
     assert_eq!(step(&mut chain, now, set(), &[device(1)]), Err(Error::Unauthorized));
     assert_eq!(step(&mut chain, now, set(), &[device(1), device(1)]), Err(Error::Unauthorized));
     let without = Body::SetRecovery { recovery: None, ring: vec![] };
@@ -308,7 +346,7 @@ fn one_device_does_not_replace_the_recovery_key() {
 
 #[test]
 fn the_first_recovery_key() {
-    let set = || Body::SetRecovery { recovery: Some(recovery(RECOVERY)), ring: ring(Scope::Main, 1) };
+    let set = || Body::SetRecovery { recovery: Some(recovery(RECOVERY)), ring: ring(Scope::Main, 0) };
     let mut alone = genesis(false);
     step(&mut alone, START, set(), &[device(1)]).unwrap(); // right after enabling
     let mut chain = genesis(false);
@@ -316,6 +354,9 @@ fn the_first_recovery_key() {
     assert_eq!(step(&mut chain, START + HOUR, set(), &[device(2)]), Err(Error::TooYoung));
     let no_secrets = Body::SetRecovery { recovery: Some(recovery(RECOVERY)), ring: vec![] };
     assert_eq!(step(&mut chain, START + 30 * HOUR, no_secrets, &[device(1)]), Err(Error::State));
+    let foreign = [ring(Scope::Main, 0), ring(Scope::Sensitive, 0)].concat();
+    let foreign = Body::SetRecovery { recovery: Some(recovery(RECOVERY)), ring: foreign };
+    assert_eq!(step(&mut chain, START + 30 * HOUR, foreign, &[device(2)]), Err(Error::State)); // it has only `Main`
     step(&mut chain, START + 30 * HOUR, set(), &[device(2)]).unwrap();
 }
 

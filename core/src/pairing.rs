@@ -252,7 +252,8 @@ impl Request {
     }
 }
 
-/// What the new device needs to begin: the space, the chain head to pin and the secrets of every epoch so far.
+/// What the new device needs to begin: the space, the chain head to pin and the newest secret of every scope it may
+/// read. Earlier secrets follow from those by [`crate::keys::open_previous`].
 /// It fetches the chain itself, checks that it leads to `head`, that its own keys are in it, and every secret with
 /// [`crate::chain::Chain::is_secret`].
 #[derive(Clone, PartialEq, Eq)]

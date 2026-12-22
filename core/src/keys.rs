@@ -3,7 +3,7 @@
 use alloc::format;
 use zeroize::Zeroizing;
 
-use crate::crypto::hkdf_sha256;
+use crate::crypto::{Error, hkdf_sha256, xchacha_open, xchacha_seal};
 
 pub const PREFIX: &str = "tghub-sync/v1/";
 
@@ -69,6 +69,37 @@ pub fn commitment(secret: &[u8; 32], scope: Scope, epoch: u32) -> [u8; 32] {
     *derive(secret, &format!("{PREFIX}{}/{epoch}/commit", scope.label()))
 }
 
+/// A secret of 32 bytes and its tag.
+pub const WRAPPED: usize = 48;
+
+/// The key that wraps the secret of the epoch before `epoch`. It encrypts that one value only, so the nonce is zero.
+fn previous_key(secret: &[u8; 32], scope: Scope, epoch: u32) -> Secret {
+    derive(secret, &format!("{PREFIX}{}/{epoch}/prev", scope.label()))
+}
+
+/// The secret of the epoch before `epoch`, encrypted with the secret of `epoch`: whoever is given the newest secret
+/// reaches all earlier ones, however many there are.
+pub fn wrap_previous(
+    secret: &[u8; 32],
+    scope: Scope,
+    epoch: u32,
+    previous: &[u8; 32],
+) -> Result<[u8; WRAPPED], Error> {
+    let wrapped = xchacha_seal(&previous_key(secret, scope, epoch), &[0; 24], &[], previous)?;
+    wrapped.try_into().map_err(|_| Error::Aead)
+}
+
+/// Opens what [`wrap_previous`] made. Check the result with [`crate::chain::Chain::is_secret`].
+pub fn open_previous(
+    secret: &[u8; 32],
+    scope: Scope,
+    epoch: u32,
+    wrapped: &[u8; WRAPPED],
+) -> Result<Secret, Error> {
+    let opened = Zeroizing::new(xchacha_open(&previous_key(secret, scope, epoch), &[0; 24], &[], wrapped)?);
+    Ok(Zeroizing::new(opened.as_slice().try_into().map_err(|_| Error::Aead)?))
+}
+
 /// Everything the optional recovery key gives; nothing of it is stored.
 pub struct Recovery {
     /// Ed25519 seed that signs links on behalf of the recovery key.
@@ -105,12 +136,28 @@ mod tests {
                     assert!(seen.insert(*scope_key(&secret, scope, epoch, purpose)));
                 }
                 assert!(seen.insert(commitment(&secret, scope, epoch)));
+                assert!(seen.insert(*previous_key(&secret, scope, epoch)));
             }
         }
         let recovery = Recovery::derive(&secret);
         assert!(seen.insert(*recovery.sign_seed) && seen.insert(*recovery.box_secret));
         assert!(!seen.iter().any(|key| key[..16] == recovery.locator));
         assert_eq!(Scope::from_code(2), None);
+    }
+
+    #[test]
+    fn earlier_secrets_are_reached_from_the_newest() {
+        let secrets = [[1; 32], [2; 32], [3; 32]];
+        let wrap = |epoch: u32| {
+            let at = epoch as usize;
+            wrap_previous(&secrets[at], Scope::Main, epoch, &secrets[at - 1]).unwrap()
+        };
+        let second = open_previous(&secrets[2], Scope::Main, 2, &wrap(2)).unwrap();
+        assert_eq!(*open_previous(&second, Scope::Main, 1, &wrap(1)).unwrap(), secrets[0]);
+        // Not the other way round, nor in another scope or epoch.
+        assert!(open_previous(&secrets[0], Scope::Main, 1, &wrap(1)).is_err());
+        assert!(open_previous(&secrets[1], Scope::Sensitive, 1, &wrap(1)).is_err());
+        assert!(open_previous(&secrets[1], Scope::Main, 2, &wrap(1)).is_err());
     }
 
     // Fixes the labels: computed independently with Python's hmac and hashlib.

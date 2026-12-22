@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::crypto::{ed25519_sign, ed25519_verify, sha256};
-use crate::keys::{Scope, commitment};
+use crate::keys::{Scope, WRAPPED, commitment};
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
@@ -23,6 +23,9 @@ pub const MAX_LINK: usize = 16 * 1024;
 const MAX_TEXT: usize = 128;
 /// X25519 ephemeral key, 32-byte secret, Poly1305 tag.
 pub const SEALED: usize = 80;
+/// Devices connected at once. What the server keeps grows with their square, and a stolen device must not be able to
+/// flood the space. Resetting by the recovery key removes all of them first, so it always has room.
+pub const MAX_DEVICES: usize = 32;
 /// A device may disconnect others only this long after it joined.
 pub const MATURITY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How far ahead of the verifier's clock (Telegram's time) a link may be dated.
@@ -89,16 +92,19 @@ pub enum Party {
     Recovery,
 }
 
-/// A new epoch of a scope: its secret sealed to every member that may read on, and [`crate::keys::commitment`] to it.
+/// A new epoch of a scope: its secret sealed to every member that may read on, [`commitment`] to it, and the secret of
+/// the epoch before, wrapped with [`crate::keys::wrap_previous`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotation {
     pub scope: Scope,
     pub epoch: u32,
     pub commitment: [u8; 32],
+    /// `None` in the first epoch and where `Sensitive` starts anew, because nobody has its earlier secrets.
+    pub previous: Option<[u8; WRAPPED]>,
     pub sealed: Vec<(Party, [u8; SEALED])>,
 }
 
-/// The secret of one existing epoch, sealed to the one party the link is about.
+/// The secret of a scope's newest epoch, sealed to the one party the link is about. Earlier ones follow from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingEntry {
     pub scope: Scope,
@@ -257,7 +263,11 @@ pub(crate) fn read_list<T>(
 fn write_rotations(w: &mut Writer, rotations: &[Rotation]) {
     w.array(rotations.len());
     for rotation in rotations {
-        w.array(4).uint(rotation.scope.code()).uint(rotation.epoch.into()).bytes(&rotation.commitment);
+        w.array(5).uint(rotation.scope.code()).uint(rotation.epoch.into()).bytes(&rotation.commitment);
+        match &rotation.previous {
+            Some(wrapped) => w.bytes(wrapped),
+            None => w.null(),
+        };
         w.array(rotation.sealed.len());
         for (party, sealed) in &rotation.sealed {
             w.array(2);
@@ -269,13 +279,14 @@ fn write_rotations(w: &mut Writer, rotations: &[Rotation]) {
 
 fn read_rotations(r: &mut Reader) -> Result<Vec<Rotation>, Malformed> {
     read_list(r, |r| {
-        r.tuple(4)?;
+        r.tuple(5)?;
         let (scope, epoch, commitment) = (read_scope(r)?, read_epoch(r)?, r.fixed()?);
+        let previous = if r.null() { None } else { Some(r.fixed()?) };
         let sealed = read_list(r, |r| {
             r.tuple(2)?;
             Ok((read_party(r)?, r.fixed()?))
         })?;
-        Ok(Rotation { scope, epoch, commitment, sealed })
+        Ok(Rotation { scope, epoch, commitment, previous, sealed })
     })
 }
 
@@ -787,7 +798,7 @@ impl Chain {
                     // Nobody holds the secrets: the first member starts a new epoch, older records stay closed.
                     [signer] if *signer == target && empty => {
                         self.set_sensitive(signer, seq, true);
-                        self.rotate(rotations, seq, &[Scope::Sensitive])?;
+                        self.start_epochs(rotations, seq, &[Scope::Sensitive], true)?;
                         self.require_rotated(&[Scope::Sensitive], seq)?;
                         if !ring.is_empty() {
                             return Err(Error::State);
@@ -796,8 +807,8 @@ impl Chain {
                     [member, joining]
                         if *joining == target && self.scopes_of(member, last).contains(&Scope::Sensitive) =>
                     {
-                        self.check_ring(&ring)?;
-                        if !rotations.is_empty() || ring.iter().any(|entry| entry.scope != Scope::Sensitive) {
+                        self.check_ring(&ring, &[Scope::Sensitive])?;
+                        if !rotations.is_empty() || ring.is_empty() {
                             return Err(Error::State);
                         }
                         self.set_sensitive(joining, seq, true);
@@ -847,8 +858,11 @@ impl Chain {
                     }
                     _ => return Err(Error::Unauthorized),
                 }
-                self.check_ring(&ring)?;
-                if recovery.is_none() != ring.is_empty() {
+                // `Sensitive` only if a signer has it; otherwise the recovery key gets it with the next epoch.
+                let scopes: Vec<_> = signers.iter().flat_map(|signer| self.scopes_of(signer, last)).collect();
+                self.check_ring(&ring, &scopes)?;
+                let main = ring.iter().any(|entry| entry.scope == Scope::Main);
+                if recovery.is_some() != main || (recovery.is_none() && !ring.is_empty()) {
                     return Err(Error::State);
                 }
                 self.recovery = recovery;
@@ -863,7 +877,7 @@ impl Chain {
         let reused = self.devices.iter().any(|device| {
             device.keys.id == keys.id || device.keys.sign == keys.sign || device.keys.seal == keys.seal
         });
-        if reused {
+        if reused || self.active(seq).count() >= MAX_DEVICES {
             return Err(Error::State);
         }
         let sensitive = if sensitive { [(seq, true)].into() } else { Vec::new() };
@@ -926,12 +940,26 @@ impl Chain {
     /// after the link and, if there is a recovery key, always to it too. A member may be left out (its Telegram
     /// session has ended), an outsider may not be let in.
     fn rotate(&mut self, rotations: Vec<Rotation>, seq: u64, allowed: &[Scope]) -> Result<(), Error> {
+        self.start_epochs(rotations, seq, allowed, false)
+    }
+
+    /// [`Chain::rotate`]; `anew`: whoever starts the epoch does not have the secret before it.
+    fn start_epochs(
+        &mut self,
+        rotations: Vec<Rotation>,
+        seq: u64,
+        allowed: &[Scope],
+        anew: bool,
+    ) -> Result<(), Error> {
         let mut done = Vec::new();
-        for Rotation { scope, epoch, commitment, sealed } in rotations {
+        for Rotation { scope, epoch, commitment, previous, sealed } in rotations {
             if done.contains(&scope) || !allowed.contains(&scope) || epoch != self.next_epoch(scope) {
                 return Err(Error::State);
             }
             done.push(scope);
+            if previous.is_some() != (epoch > 0 && !anew) {
+                return Err(Error::State);
+            }
             let mut to = Vec::new();
             for (party, _) in &sealed {
                 let known = match party {
@@ -956,11 +984,12 @@ impl Chain {
         if scopes.iter().all(rotated) { Ok(()) } else { Err(Error::State) }
     }
 
-    /// Entries of existing epochs, each once.
-    fn check_ring(&self, ring: &[RingEntry]) -> Result<(), Error> {
+    /// The newest epoch of some of the `allowed` scopes, each once.
+    fn check_ring(&self, ring: &[RingEntry], allowed: &[Scope]) -> Result<(), Error> {
         for (index, entry) in ring.iter().enumerate() {
-            let same = |other: &RingEntry| (other.scope, other.epoch) == (entry.scope, entry.epoch);
-            if entry.epoch >= self.next_epoch(entry.scope) || ring[..index].iter().any(same) {
+            let twice = ring[..index].iter().any(|other| other.scope == entry.scope);
+            let newest = self.epochs[entry.scope as usize].last().is_some_and(|epoch| epoch.number == entry.epoch);
+            if twice || !newest || !allowed.contains(&entry.scope) {
                 return Err(Error::State);
             }
         }
