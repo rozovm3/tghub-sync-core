@@ -16,11 +16,12 @@ use alloc::vec::Vec;
 use crate::blob::{self, Digest, PART};
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::{Chain, Id, LogHead};
+use crate::codec::{Codec, structure};
 use crate::crypto;
 use crate::envelope::{Header, Log, pad, unpad};
 use crate::keys::{Scope, Secret, snapshot_key};
 use crate::merge::{Entry, State};
-use crate::record::{Announcement, Codec, structure};
+use crate::record::Announcement;
 
 const VERSION: u64 = 1;
 /// The last part is padded to a multiple of this.

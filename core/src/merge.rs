@@ -11,6 +11,7 @@ use core::cmp::Reverse;
 
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::Id;
+use crate::codec::{Codec, structure, variants};
 use crate::record::*;
 
 /// Records dated further ahead of Telegram's time wait. They are not refused: another device, seeing them later, would
