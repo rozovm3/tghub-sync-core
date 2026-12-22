@@ -17,7 +17,7 @@ server addresses, keys or tokens.
 
 The C ABI (stage 0.5, integration check) has the version and a known-answer self-test of HKDF-SHA-256,
 XChaCha20-Poly1305 and Ed25519. In the Rust library, not yet exposed to the clients: key derivation, the signed
-chain of devices, the encrypted per-device logs and pairing by a 9-digit code (SPAKE2). The protocol has had no
+chain of devices, the encrypted per-device logs, pairing by a 9-digit code (SPAKE2), the records and their merging. The protocol has had no
 independent review yet and may change; neither has the `spake2` crate, by its own account.
 
 ## Building and checking
