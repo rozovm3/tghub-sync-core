@@ -13,7 +13,7 @@ repository = "https://github.com/rozovm3/tghub-sync-core"
 tghub-sync-core = { path = "core" }
 hkdf = "0.12"
 sha2 = { version = "0.10", default-features = false }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "stream"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 crypto_box = { version = "0.9.1", default-features = false, features = ["salsa20", "rand_core", "seal"] }

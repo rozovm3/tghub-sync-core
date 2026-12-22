@@ -168,6 +168,8 @@ macro_rules! variants {
     };
 }
 
+pub(crate) use {structure, variants};
+
 code! {
     /// Secret chats have no kind here: their ids mean nothing on another device.
     PeerKind { User = 0, Group = 1, Channel = 2, }
@@ -525,6 +527,15 @@ structure! {
     }
 }
 
+structure! {
+    /// The author has written a snapshot of the scope this record is in: see [`crate::snapshot`].
+    Announcement {
+        blob: [u8; 16],
+        /// Of the whole file: [`crate::blob::Digest`].
+        digest: [u8; 32],
+    }
+}
+
 variants! {
     Body {
         Copy(Copy) = 0,
@@ -535,6 +546,7 @@ variants! {
         OwnClear(OwnClear) = 5,
         Seen(Seen) = 6,
         Change(Change) = 7,
+        Snapshot(Announcement) = 8,
     }
 }
 
@@ -549,12 +561,12 @@ impl Body {
             Self::OwnClear(clear) => &clear.peer,
             Self::Seen(seen) => &seen.peer,
             Self::Change(Change { key: SettingKey::Exception(exception), .. }) => &exception.peer,
-            Self::Change(_) => return None,
+            Self::Change(_) | Self::Snapshot(_) => return None,
         })
     }
 
     /// What the types alone do not say.
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         let sorted = |ids: &[u32]| ids.is_sorted_by(|a, b| a < b) && ids.first() != Some(&0);
         let served = self.peer().is_some_and(|peer| peer.kind == PeerKind::User && peer.id == SERVICE_CHAT);
         !served
@@ -572,6 +584,7 @@ impl Body {
                 Self::EraseMedia(erase) => sorted(&erase.ids) && erase.kinds.is_sorted_by(|a, b| a < b),
                 Self::OwnClear(clear) => clear.max_id > 0,
                 Self::Seen(seen) => seen.id > 0 && seen.root != Some(0),
+                Self::Snapshot(_) => true,
                 Self::Change(change) => {
                     // Whoever has seen a change dates its own later. So nobody can claim to have seen the future and
                     // cancel changes that are still to come.

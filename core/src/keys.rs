@@ -63,6 +63,12 @@ pub fn scope_key(secret: &[u8; 32], scope: Scope, epoch: u32, purpose: Purpose) 
     derive(secret, &format!("{PREFIX}{}/{epoch}/{purpose}", scope.label()))
 }
 
+/// The key of one snapshot, by the id of its file: a new random id for every snapshot, or the encryption breaks.
+pub fn snapshot_key(secret: &[u8; 32], scope: Scope, epoch: u32, blob: &[u8; 16]) -> Secret {
+    let blob = u128::from_be_bytes(*blob);
+    derive(secret, &format!("{PREFIX}{}/{epoch}/snapshot/{blob:032x}", scope.label()))
+}
+
 /// Identifies a scope's secret without revealing it. The link that starts an epoch carries it, so every recipient can
 /// tell that it was given the same secret as the others.
 pub fn commitment(secret: &[u8; 32], scope: Scope, epoch: u32) -> [u8; 32] {
@@ -135,6 +141,8 @@ mod tests {
                 for purpose in [Purpose::Record, Purpose::MediaKey, Purpose::Dedup] {
                     assert!(seen.insert(*scope_key(&secret, scope, epoch, purpose)));
                 }
+                assert!(seen.insert(*snapshot_key(&secret, scope, epoch, &[0; 16])));
+                assert!(seen.insert(*snapshot_key(&secret, scope, epoch, &[1; 16])));
                 assert!(seen.insert(commitment(&secret, scope, epoch)));
                 assert!(seen.insert(*previous_key(&secret, scope, epoch)));
             }

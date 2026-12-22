@@ -41,7 +41,7 @@ fn round_trip_and_padding() {
 #[test]
 fn bad_padding_is_refused() {
     for padded in [vec![0; 256], vec![1; 256], [vec![0x80], vec![0; 511]].concat(), vec![0x80]] {
-        assert_eq!(unpad(padded), Err(Malformed));
+        assert_eq!(unpad(padded, PAD), Err(Malformed));
     }
 }
 

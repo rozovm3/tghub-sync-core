@@ -2,8 +2,9 @@
 //!
 //! What is here: thin wrappers over audited primitives with a known-answer self-test ([`crypto`], [`selftest`]), the
 //! key hierarchy ([`keys`]), the signed chain of devices ([`chain`]), the encrypted per-device logs ([`envelope`]) and
-//! connecting a device by a short code ([`pairing`]), what the logs carry ([`record`]) and how it merges ([`merge`]).
-//! Still to come: snapshots, media files, the C ABI for all of it.
+//! connecting a device by a short code ([`pairing`]), what the logs carry ([`record`]), how it merges ([`merge`]), encrypted
+//! files ([`blob`]) and the state in one of them, for whoever comes when old records are gone ([`snapshot`]).
+//! Still to come: media files, the C ABI for all of it.
 //! No primitive is implemented here. The crate has no clock, no randomness and no input or output: the caller
 //! passes Telegram's time and fresh random bytes in.
 
@@ -12,6 +13,7 @@
 
 extern crate alloc;
 
+pub mod blob;
 pub mod cbor;
 pub mod chain;
 pub mod crypto;
@@ -21,6 +23,7 @@ pub mod merge;
 pub mod pairing;
 pub mod record;
 pub mod selftest;
+pub mod snapshot;
 
 /// Version of this crate, as the clients show it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

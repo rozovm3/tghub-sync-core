@@ -8,6 +8,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::Id;
 use crate::record::*;
 
@@ -16,6 +17,47 @@ use crate::record::*;
 const AHEAD: u64 = 24 * 60 * 60;
 /// Deletions that my own clearing of a chat causes reach other devices up to this long before its recorded time.
 const CLEAR_SLACK: u32 = 2 * 60;
+
+/// Most ids in one record of [`State::entries`].
+const GROUP: usize = 1024;
+
+structure! {
+    Authored { author: Id, body: Body, }
+}
+
+structure! {
+    /// Kinds of media other devices have reported for a copy, besides the one in its content.
+    Kinds { key: MsgKey, kinds: Vec<MediaKind>, }
+}
+
+variants! {
+    /// A part of a state. The author is left out where merging does not look at it.
+    Entry { Record(Body) = 0, Authored(Authored) = 1, Kinds(Kinds) = 2, }
+}
+
+impl Entry {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Record(body) => body.valid() && !matches!(body, Body::Change(_) | Body::Snapshot(_)),
+            Self::Authored(authored) => authored.body.valid() && !matches!(authored.body, Body::Snapshot(_)),
+            Self::Kinds(kinds) => !kinds.kinds.is_empty() && kinds.kinds.is_sorted_by(|a, b| a < b),
+        }
+    }
+}
+
+/// Joins neighbours with the same chat, [`GROUP`] at most.
+fn grouped<T>(items: impl Iterator<Item = (Peer, T)>) -> impl Iterator<Item = (Peer, Vec<T>)> {
+    let mut items = items.peekable();
+    core::iter::from_fn(move || {
+        let (peer, first) = items.next()?;
+        let mut group = Vec::from([first]);
+        while group.len() < GROUP {
+            let Some((_, item)) = items.next_if(|(next, _)| *next == peer) else { break };
+            group.push(item);
+        }
+        Some((peer, group))
+    })
+}
 
 /// All copies of one message joined.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +87,18 @@ impl Register {
             let known = self.seen.entry(seen.device).or_default();
             *known = seen.stamp.max(*known);
         }
+    }
+
+    /// Changes that make up the register. All that has been seen goes with the latest of them: whoever saw a change
+    /// made a later one, so this is a valid record.
+    fn changes(&self, key: &SettingKey) -> impl Iterator<Item = Entry> {
+        let latest = self.values.iter().max_by_key(|(device, (stamp, _))| (*stamp, **device)).map(|(id, _)| *id);
+        self.values.iter().map(move |(author, (stamp, value))| {
+            let all = self.seen.iter().filter(|_| latest == Some(*author));
+            let seen = all.map(|(device, stamp)| SeenChange { device: *device, stamp: *stamp }).collect();
+            let change = Change { key: key.clone(), value: value.clone(), stamp: *stamp, seen };
+            Entry::Authored(Authored { author: *author, body: Body::Change(change) })
+        })
     }
 
     /// Of the changes nobody has replaced, the most private one, or the last where privacy does not matter.
@@ -177,6 +231,8 @@ impl State {
                 self.clock = self.clock.max(change.stamp);
                 self.settings.entry(change.key.clone()).or_default().add(author, &change);
             }
+            // Concerns only a device that starts from it.
+            Body::Snapshot(_) => {}
         }
         Outcome::Applied
     }
@@ -257,8 +313,13 @@ impl State {
         if self.dead.insert(key) {
             self.items.remove(&key);
             self.dead_media.remove(&key);
-            self.versions.retain(|version, _| version.message != key);
-            self.dead_versions.retain(|version| version.message != key);
+            let versions = Self::versions_of(key);
+            for version in self.versions.range(versions.clone()).map(|(key, _)| *key).collect::<Vec<_>>() {
+                self.versions.remove(&version);
+            }
+            for version in self.dead_versions.range(versions).copied().collect::<Vec<_>>() {
+                self.dead_versions.remove(&version);
+            }
         }
     }
 
@@ -271,6 +332,71 @@ impl State {
 
     fn keys_of(&self, peer: Peer) -> Vec<MsgKey> {
         self.items.range(MsgKey { peer, id: 0 }..=MsgKey { peer, id: u32::MAX }).map(|(key, _)| *key).collect()
+    }
+
+    /// The shortest set of records that gives this state, what waits included: applied to an empty state they make the
+    /// same one, applied to any other they join the two. What is erased comes first, so that it is never built up.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = Entry> {
+        let message = |key: &MsgKey| (key.peer, key.id);
+        let dead = grouped(self.dead.iter().map(message))
+            .map(|(peer, ids)| Body::EraseMessages(EraseMessages { peer, ids, until: None }));
+        let erased = self.erased_until.iter().map(|(peer, until)| {
+            Body::EraseMessages(EraseMessages { peer: *peer, ids: Vec::new(), until: Some(*until) })
+        });
+        let dead_versions = grouped(self.dead_versions.iter().map(|key| (key.message.peer, *key)))
+            .map(|(peer, keys)| Body::EraseVersions(EraseVersions { peer, keys, until: None }));
+        let erased_versions = self.versions_erased_until.iter().map(|(peer, until)| {
+            Body::EraseVersions(EraseVersions { peer: *peer, keys: Vec::new(), until: Some(*until) })
+        });
+        let dead_media = grouped(self.dead_media.iter().map(message))
+            .map(|(peer, ids)| Body::EraseMedia(EraseMedia { peer, ids, kinds: Vec::new(), until: None }));
+        let erased_media = self.media_erased_until.iter().map(|((peer, kind), until)| {
+            let (kinds, until) = ([*kind].into(), Some(*until));
+            Body::EraseMedia(EraseMedia { peer: *peer, ids: Vec::new(), kinds, until })
+        });
+        let cleared = self.cleared.iter().cloned().map(Body::OwnClear);
+        let seen =
+            self.seen.iter().map(|((peer, root), id)| Body::Seen(Seen { peer: *peer, root: *root, id: *id }));
+        let copies = self.items.iter().flat_map(|(key, item)| {
+            let Item { captured, flags, content, .. } = item.clone();
+            let own = content.media.as_ref().map(|media| media.kind);
+            let kinds: Vec<_> = item.kinds.iter().copied().filter(|kind| Some(*kind) != own).collect();
+            let kinds = (!kinds.is_empty()).then_some(Entry::Kinds(Kinds { key: *key, kinds }));
+            let copy = Body::Copy(Copy { key: *key, captured, flags, content });
+            [Some(Entry::Record(copy)), kinds].into_iter().flatten()
+        });
+        let versions = self.versions.values().cloned().map(Body::Version);
+        let settings = self.settings.iter().flat_map(|(key, register)| register.changes(key));
+        let waiting =
+            self.waiting.iter().cloned().map(|(author, body)| Entry::Authored(Authored { author, body }));
+
+        let first = dead.chain(erased).chain(dead_versions).chain(erased_versions).chain(dead_media);
+        let first = first.chain(erased_media).chain(cleared).chain(seen).map(Entry::Record);
+        first.chain(copies).chain(versions.map(Entry::Record)).chain(settings).chain(waiting)
+    }
+
+    pub(crate) fn join(&mut self, entry: Entry, now: u64) {
+        match entry {
+            Entry::Record(body) => {
+                self.apply([0; 16], body, now);
+            }
+            Entry::Authored(Authored { author, body }) => {
+                self.apply(author, body, now);
+            }
+            Entry::Kinds(Kinds { key, kinds }) => {
+                if let Some(item) = self.items.get_mut(&key) {
+                    item.kinds.extend(kinds);
+                    self.settle(key);
+                }
+            }
+        }
+    }
+
+    /// Joins the state of a snapshot into what this device already has. `now` as in [`State::apply`].
+    pub fn merge(&mut self, other: &State, now: u64) {
+        for entry in other.entries() {
+            self.join(entry, now);
+        }
     }
 
     /// The copy of a message, unless erased or made only because I cleared the chat myself.

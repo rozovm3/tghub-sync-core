@@ -91,18 +91,18 @@ fn message(header: &Header, nonce: &[u8; 24], sealed: &[u8]) -> Vec<u8> {
     [ENVELOPE_DOMAIN, &unsigned(header, nonce, sealed, Header::ITEMS + 2).finish()].concat()
 }
 
-/// ISO/IEC 7816-4: 0x80, then zeros up to a multiple of 256, so that the length tells little.
-fn pad(record: &[u8]) -> Vec<u8> {
-    let mut padded = Vec::with_capacity((record.len() / PAD + 1) * PAD);
-    padded.extend_from_slice(record);
+/// ISO/IEC 7816-4: 0x80, then zeros up to a multiple of `block`, so that the length tells little.
+pub(crate) fn pad(data: &[u8], block: usize) -> Vec<u8> {
+    let mut padded = Vec::with_capacity((data.len() / block + 1) * block);
+    padded.extend_from_slice(data);
     padded.push(0x80);
-    padded.resize(padded.len().next_multiple_of(PAD), 0);
+    padded.resize(padded.len().next_multiple_of(block), 0);
     padded
 }
 
-fn unpad(mut padded: Vec<u8>) -> Result<Vec<u8>, Malformed> {
+pub(crate) fn unpad(mut padded: Vec<u8>, block: usize) -> Result<Vec<u8>, Malformed> {
     let end = padded.iter().rposition(|byte| *byte != 0).ok_or(Malformed)?;
-    if padded[end] != 0x80 || padded.len() != (end / PAD + 1) * PAD {
+    if padded[end] != 0x80 || padded.len() != (end / block + 1) * block {
         return Err(Malformed);
     }
     padded.truncate(end);
@@ -125,7 +125,7 @@ impl Envelope {
             return Err(Error::TooLong);
         }
         let sealed =
-            xchacha_seal(key, &nonce, &header.associated_data(), &pad(record)).map_err(|_| Error::TooLong)?;
+            xchacha_seal(key, &nonce, &header.associated_data(), &pad(record, PAD)).map_err(|_| Error::TooLong)?;
         let signature = ed25519_sign(seed, &message(&header, &nonce, &sealed));
         Ok(Self { header, nonce, sealed, signature })
     }
@@ -172,7 +172,7 @@ impl Envelope {
     pub fn open(&self, key: &[u8; 32]) -> Result<Vec<u8>, Error> {
         let padded = xchacha_open(key, &self.nonce, &self.header.associated_data(), &self.sealed)
             .map_err(|_| Error::Forged)?;
-        Ok(unpad(padded)?)
+        Ok(unpad(padded, PAD)?)
     }
 }
 

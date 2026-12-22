@@ -315,7 +315,68 @@ fn any_order_gives_one_state() {
             }
         }
         assert!(results.windows(2).all(|pair| pair[0] == pair[1]), "{records:#?}");
+
+        // A device that starts from a snapshot of some records and reads the rest, or joins what it has saved itself
+        // to a snapshot, ends in the same state as well.
+        let (old, new) = records.split_at(dice.roll(records.len() as u32) as usize);
+        let of = |records: &[(u8, Body)]| {
+            let mut state = State::default();
+            for (author, body) in records {
+                state.apply(id(*author), body.clone(), NOW);
+            }
+            state
+        };
+        let (old, new, all) = (of(old), of(new), of(&records));
+        let mut started = copied(&old);
+        assert!(started == old && started.clock == old.clock, "{old:#?}");
+        started.merge(&new, NOW);
+        let mut joined = new;
+        joined.merge(&old, NOW);
+        assert!(started == all && joined == all && started.clock == all.clock, "{records:#?}");
     }
+}
+
+/// The state made anew from its entries, each written and read.
+fn copied(state: &State) -> State {
+    let mut copy = State::default();
+    for entry in state.entries() {
+        let mut w = Writer::new();
+        entry.write(&mut w);
+        let bytes = w.finish();
+        let mut r = Reader::new(&bytes);
+        let read = Entry::read(&mut r).unwrap();
+        assert!(r.finish().is_ok() && read == entry && read.valid(), "{entry:?}");
+        copy.join(read, NOW);
+    }
+    copy
+}
+
+#[test]
+fn a_snapshot_keeps_what_waits_and_long_lists() {
+    let mut state = State::default();
+    let ids: Vec<u32> = (1..=2500).collect();
+    state.apply(id(1), erase(&ids, None), NOW);
+    let later = NOW + 2 * AHEAD;
+    let change = state.change(id(1), SettingKey::Ghost(Ghost::Read), Value::Number(1), later * 1000);
+    assert_eq!(state.apply(id(1), Body::Change(change), NOW), Outcome::Waits);
+    assert_eq!(state.entries().count(), 4); // 1024 + 1024 + 452 ids, and what waits
+    let mut copy = copied(&state);
+    assert!(copy == state && copy.waiting == state.waiting);
+    copy.advance(later);
+    assert_eq!(copy.setting(&SettingKey::Ghost(Ghost::Read)), Some(&Value::Number(1)));
+}
+
+#[test]
+fn entries_of_a_snapshot_are_checked() {
+    let change = State::default().change(id(1), SettingKey::Ghost(Ghost::Read), Value::Number(1), NOW * 1000);
+    let announcement = Body::Snapshot(Announcement { blob: [1; 16], digest: [2; 32] });
+    let authored = |body| Entry::Authored(Authored { author: id(1), body });
+    let kinds = |kinds| Entry::Kinds(Kinds { key: key(1), kinds });
+    assert!(authored(Body::Change(change.clone())).valid());
+    assert!(!Entry::Record(Body::Change(change)).valid()); // whose?
+    assert!(!Entry::Record(announcement.clone()).valid() && !authored(announcement).valid());
+    assert!(!Entry::Record(erase(&[2, 1], None)).valid());
+    assert!(!kinds(vec![]).valid() && !kinds(vec![MediaKind::Video, MediaKind::Photo]).valid());
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! primitives in use stay listed in one place.
 
 use alloc::vec::Vec;
+use chacha20poly1305::aead::stream::{NewStream, StreamBE32, StreamPrimitive};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use crypto_box::{PublicKey, SecretKey};
@@ -44,6 +45,28 @@ pub fn xchacha_open(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], sealed: &[u8])
     XChaCha20Poly1305::new(key.into())
         .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
         .map_err(|_| Error::Aead)
+}
+
+/// STREAM (Hoang, Reyhanitabar, Rogaway, Vizar 2015) with a 32-bit big-endian counter over XChaCha20-Poly1305, as in the
+/// `aead` crate. Every key encrypts one file only, so the rest of the nonce is zero.
+fn stream(key: &[u8; 32]) -> StreamBE32<XChaCha20Poly1305> {
+    StreamBE32::from_aead(XChaCha20Poly1305::new(key.into()), &Default::default())
+}
+
+/// Encrypts part `index` of a file.
+pub fn stream_seal(
+    key: &[u8; 32],
+    index: u32,
+    last: bool,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    stream(key).encrypt(index, last, Payload { msg: plaintext, aad }).map_err(|_| Error::Aead)
+}
+
+/// Opens what [`stream_seal`] made; fails also for another index or a wrong `last`.
+pub fn stream_open(key: &[u8; 32], index: u32, last: bool, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    stream(key).decrypt(index, last, Payload { msg: sealed, aad }).map_err(|_| Error::Aead)
 }
 
 /// Ed25519 (RFC 8032) public key of a 32-byte secret seed.
