@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::crypto::{ed25519_sign, ed25519_verify, sha256};
-use crate::keys::Scope;
+use crate::keys::{Scope, commitment};
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
@@ -89,11 +89,12 @@ pub enum Party {
     Recovery,
 }
 
-/// A new epoch of a scope: its secret sealed to every member that may read on.
+/// A new epoch of a scope: its secret sealed to every member that may read on, and [`crate::keys::commitment`] to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotation {
     pub scope: Scope,
     pub epoch: u32,
+    pub commitment: [u8; 32],
     pub sealed: Vec<(Party, [u8; SEALED])>,
 }
 
@@ -182,7 +183,7 @@ fn read_party(r: &mut Reader) -> Result<Party, Malformed> {
     if r.null() { Ok(Party::Recovery) } else { Ok(Party::Device(r.fixed()?)) }
 }
 
-fn write_device(w: &mut Writer, device: &DeviceKeys) {
+pub(crate) fn write_device(w: &mut Writer, device: &DeviceKeys) {
     let session = &device.session;
     w.array(4).bytes(&device.id).bytes(&device.sign).bytes(&device.seal);
     w.array(5).uint(session.hash).uint(session.date_created).uint(session.api_id);
@@ -194,7 +195,7 @@ fn read_text(r: &mut Reader) -> Result<String, Malformed> {
     if text.len() > MAX_TEXT { Err(Malformed) } else { Ok(text.to_string()) }
 }
 
-fn read_device(r: &mut Reader) -> Result<DeviceKeys, Malformed> {
+pub(crate) fn read_device(r: &mut Reader) -> Result<DeviceKeys, Malformed> {
     r.tuple(4)?;
     let (id, sign, seal) = (r.fixed()?, r.fixed()?, r.fixed()?);
     r.tuple(5)?;
@@ -241,7 +242,7 @@ pub(crate) fn read_epoch(r: &mut Reader) -> Result<u32, Malformed> {
     r.uint()?.try_into().map_err(|_| Malformed)
 }
 
-fn read_list<T>(
+pub(crate) fn read_list<T>(
     r: &mut Reader,
     mut item: impl FnMut(&mut Reader) -> Result<T, Malformed>,
 ) -> Result<Vec<T>, Malformed> {
@@ -256,7 +257,8 @@ fn read_list<T>(
 fn write_rotations(w: &mut Writer, rotations: &[Rotation]) {
     w.array(rotations.len());
     for rotation in rotations {
-        w.array(3).uint(rotation.scope.code()).uint(rotation.epoch.into()).array(rotation.sealed.len());
+        w.array(4).uint(rotation.scope.code()).uint(rotation.epoch.into()).bytes(&rotation.commitment);
+        w.array(rotation.sealed.len());
         for (party, sealed) in &rotation.sealed {
             w.array(2);
             write_party(w, party);
@@ -267,13 +269,13 @@ fn write_rotations(w: &mut Writer, rotations: &[Rotation]) {
 
 fn read_rotations(r: &mut Reader) -> Result<Vec<Rotation>, Malformed> {
     read_list(r, |r| {
-        r.tuple(3)?;
-        let (scope, epoch) = (read_scope(r)?, read_epoch(r)?);
+        r.tuple(4)?;
+        let (scope, epoch, commitment) = (read_scope(r)?, read_epoch(r)?, r.fixed()?);
         let sealed = read_list(r, |r| {
             r.tuple(2)?;
             Ok((read_party(r)?, r.fixed()?))
         })?;
-        Ok(Rotation { scope, epoch, sealed })
+        Ok(Rotation { scope, epoch, commitment, sealed })
     })
 }
 
@@ -511,6 +513,7 @@ impl Device {
 struct Epoch {
     seq: u64,
     number: u32,
+    commitment: [u8; 32],
     due: bool,
 }
 
@@ -602,6 +605,13 @@ impl Chain {
     /// The number the next epoch of `scope` must have.
     pub fn next_epoch(&self, scope: Scope) -> u32 {
         self.epochs[scope as usize].last().map_or(0, |epoch| epoch.number + 1)
+    }
+
+    /// Whether `secret` is the one `epoch` of `scope` was started with. Check every secret received, however it came,
+    /// before using it.
+    pub fn is_secret(&self, scope: Scope, epoch: u32, secret: &[u8; 32]) -> bool {
+        let known = self.epochs[scope as usize].iter().find(|known| known.number == epoch);
+        known.is_some_and(|known| known.commitment == commitment(secret, scope, epoch))
     }
 
     pub fn is_member(&self, device: &Id, scope: Scope) -> bool {
@@ -917,7 +927,7 @@ impl Chain {
     /// session has ended), an outsider may not be let in.
     fn rotate(&mut self, rotations: Vec<Rotation>, seq: u64, allowed: &[Scope]) -> Result<(), Error> {
         let mut done = Vec::new();
-        for Rotation { scope, epoch, sealed } in rotations {
+        for Rotation { scope, epoch, commitment, sealed } in rotations {
             if done.contains(&scope) || !allowed.contains(&scope) || epoch != self.next_epoch(scope) {
                 return Err(Error::State);
             }
@@ -936,7 +946,7 @@ impl Chain {
             if to.is_empty() || (self.recovery.is_some() && !to.contains(&Party::Recovery)) {
                 return Err(Error::State);
             }
-            self.epochs[scope as usize].push(Epoch { seq, number: epoch, due: false });
+            self.epochs[scope as usize].push(Epoch { seq, number: epoch, commitment, due: false });
         }
         Ok(())
     }

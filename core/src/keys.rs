@@ -46,7 +46,7 @@ pub enum Purpose {
     Dedup,
 }
 
-fn derive<const N: usize>(secret: &[u8; 32], info: &str) -> Zeroizing<[u8; N]> {
+pub(crate) fn derive<const N: usize>(secret: &[u8; 32], info: &str) -> Zeroizing<[u8; N]> {
     let mut out = Zeroizing::new([0; N]);
     // HKDF fails only above 255 * 32 bytes; every N here is at most 32.
     hkdf_sha256(&[], secret, info.as_bytes(), &mut *out).expect("HKDF output length");
@@ -61,6 +61,12 @@ pub fn scope_key(secret: &[u8; 32], scope: Scope, epoch: u32, purpose: Purpose) 
         Purpose::Dedup => "dedup",
     };
     derive(secret, &format!("{PREFIX}{}/{epoch}/{purpose}", scope.label()))
+}
+
+/// Identifies a scope's secret without revealing it. The link that starts an epoch carries it, so every recipient can
+/// tell that it was given the same secret as the others.
+pub fn commitment(secret: &[u8; 32], scope: Scope, epoch: u32) -> [u8; 32] {
+    *derive(secret, &format!("{PREFIX}{}/{epoch}/commit", scope.label()))
 }
 
 /// Everything the optional recovery key gives; nothing of it is stored.
@@ -98,6 +104,7 @@ mod tests {
                 for purpose in [Purpose::Record, Purpose::MediaKey, Purpose::Dedup] {
                     assert!(seen.insert(*scope_key(&secret, scope, epoch, purpose)));
                 }
+                assert!(seen.insert(commitment(&secret, scope, epoch)));
             }
         }
         let recovery = Recovery::derive(&secret);

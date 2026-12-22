@@ -34,8 +34,17 @@ fn recovery(n: u8) -> RecoveryKeys {
     RecoveryKeys { sign: ed25519_public(&seed(n)), seal: [n; 32], locator: [n; 16] }
 }
 
+fn secret(epoch: u32) -> [u8; 32] {
+    [epoch as u8 + 100; 32]
+}
+
 pub(crate) fn rotation(scope: Scope, epoch: u32, to: &[Party]) -> Rotation {
-    Rotation { scope, epoch, sealed: to.iter().map(|party| (*party, [9; SEALED])).collect() }
+    Rotation {
+        scope,
+        epoch,
+        commitment: commitment(&secret(epoch), scope, epoch),
+        sealed: to.iter().map(|party| (*party, [9; SEALED])).collect(),
+    }
 }
 
 pub(crate) fn device(n: u8) -> Party {
@@ -118,6 +127,8 @@ fn genesis_is_checked() {
     let chain = genesis(true);
     assert_eq!((chain.epoch(Scope::Main), chain.epoch(Scope::Sensitive)), (Some(0), Some(0)));
     assert!(chain.is_member(&id(1), Scope::Sensitive));
+    assert!(chain.is_secret(Scope::Main, 0, &secret(0)));
+    assert!(!chain.is_secret(Scope::Main, 0, &secret(1)) && !chain.is_secret(Scope::Main, 1, &secret(1)));
 
     assert_eq!(Chain::genesis(&genesis_link(false), START - CLOCK_SKEW_MS - 1), Err(Error::Time));
     let make = |rotations, signer: u8, with_recovery: bool| {

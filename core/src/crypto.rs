@@ -4,9 +4,12 @@
 use alloc::vec::Vec;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use crypto_box::{PublicKey, SecretKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+use rand_core::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// Errors of the wrappers. They carry no detail on purpose: a caller learns only that the operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,4 +60,80 @@ pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
 pub fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
     let key = VerifyingKey::from_bytes(public).map_err(|_| Error::Signature)?;
     key.verify_strict(message, &Signature::from_bytes(signature)).map_err(|_| Error::Signature)
+}
+
+/// X25519 public key of a secret key.
+pub fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+    *SecretKey::from(*secret).public_key().as_bytes()
+}
+
+/// A 32-byte secret sealed to `public`: libsodium's `crypto_box_seal`. `entropy` must be fresh random bytes.
+pub fn seal_secret(public: &[u8; 32], entropy: &[u8; 32], secret: &[u8; 32]) -> Result<[u8; 80], Error> {
+    let sealed = PublicKey::from(*public).seal(&mut Given::new(entropy), secret).map_err(|_| Error::Aead)?;
+    sealed.try_into().map_err(|_| Error::Aead)
+}
+
+/// Opens what [`seal_secret`] produced, with the recipient's secret key.
+pub fn open_secret(key: &[u8; 32], sealed: &[u8; 80]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let opened = Zeroizing::new(SecretKey::from(*key).unseal(sealed).map_err(|_| Error::Aead)?);
+    Ok(Zeroizing::new(opened.as_slice().try_into().map_err(|_| Error::Aead)?))
+}
+
+/// Hands the caller's random bytes to crates that want a generator, each byte once.
+pub(crate) struct Given<'a>(&'a [u8]);
+
+impl<'a> Given<'a> {
+    pub(crate) fn new(entropy: &'a [u8]) -> Self {
+        Self(entropy)
+    }
+}
+
+impl RngCore for Given<'_> {
+    fn next_u32(&mut self) -> u32 {
+        rand_core::impls::next_u32_via_fill(self)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        rand_core::impls::next_u64_via_fill(self)
+    }
+
+    /// Panics rather than repeat a byte. The pinned crates ask for a fixed amount, which the tests cover.
+    fn fill_bytes(&mut self, out: &mut [u8]) {
+        let (now, later) = self.0.split_at(out.len());
+        out.copy_from_slice(now);
+        self.0 = later;
+    }
+
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(out);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Given<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_secrets() {
+        // Alice's key pair of RFC 7748, 6.1.
+        let hex = |s: &str| -> [u8; 32] {
+            core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        };
+        let key = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let public = x25519_public(&key);
+        assert_eq!(public, hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+
+        let sealed = seal_secret(&public, &[3; 32], &[5; 32]).unwrap();
+        assert_eq!(sealed[..32], x25519_public(&[3; 32]));
+        assert_eq!(*open_secret(&key, &sealed).unwrap(), [5; 32]);
+        assert_eq!(open_secret(&[1; 32], &sealed), Err(Error::Aead));
+        for index in 0..sealed.len() {
+            let mut changed = sealed;
+            changed[index] ^= 1;
+            assert_eq!(open_secret(&key, &changed), Err(Error::Aead));
+        }
+    }
 }
