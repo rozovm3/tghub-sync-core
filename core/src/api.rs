@@ -224,11 +224,14 @@ variants! {
         /// Drops the slot for both sides. Answer: [`Answer::Done`].
         CloseSlot(Ticket) = 6,
 
-        // In a session. These four are open to a device before [`Call::Confirm`]; the first two also to a recovery key.
+        // In a session. These five are open to a device before [`Call::Confirm`]; the first three also to a recovery key.
         /// Links from this number on. Answer: [`Answer::Links`].
         Links(u64) = 10,
         /// A signed link. Answer: [`Answer::Head`].
         AppendLink(Vec<u8>) = 11,
+        /// The ends of all logs, those of removed devices too: a reset with the recovery key names them. Answer:
+        /// [`Answer::Ends`].
+        Ends(()) = 14,
         /// After [`Statement::generation`] has changed: the head this device has pinned. Answer:
         /// [`Answer::Confirmation`].
         Confirm(Confirm) = 12,
@@ -283,6 +286,7 @@ variants! {
         Head(Head) = 11,
         Confirmation(Confirmation) = 12,
         Usage(Usage) = 13,
+        Ends(Vec<End>) = 14,
         Appended(Appended) = 20,
         News(News) = 21,
         Snapshots(Vec<Snapshot>) = 24,
@@ -309,7 +313,9 @@ variants! {
         Conflict(()) = 5,
         /// The link does not continue the chain; the number of the last one. Fetch the rest and sign anew.
         ChainConflict(u64) = 6,
-        /// The envelopes do not continue the log; the number it goes on with.
+        /// The envelopes do not continue the log; the number it goes on with. Of a link that removes a device: its
+        /// log is longer than the link says. Read it to the end, or ask for [`Call::Ends`], and sign anew; until
+        /// then the server takes nothing from that device for a minute.
         LogConflict(u64) = 7,
         /// A signature or a rule of the chain is violated.
         Refused(()) = 8,
