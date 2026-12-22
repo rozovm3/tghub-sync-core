@@ -68,6 +68,12 @@ fn file(target: Target, blob: u8, size: u64) -> File {
     File { target, blob: [blob; 16], size, content: [size as u8; 32] }
 }
 
+fn report(at: u32, understands: u32) -> Report {
+    let reached = vec![Reached { device: id(1), seq: 5, hash: [5; 32] }];
+    let held = [None, Some(MediaKind::Photo)].map(|kind| Held { kind, count: 2, bytes: 3 });
+    Report { at, understands, reached, held: held.into() }
+}
+
 fn erase(ids: &[u32], until: Option<u32>) -> Body {
     Body::EraseMessages(EraseMessages { peer: PEER, ids: ids.to_vec(), until })
 }
@@ -188,6 +194,65 @@ fn files_of_messages() {
     assert!(blobs(&state).is_empty() && state.stored_content(&[9; 32]).is_none());
     let again = all_orders(&[(1, copy(1, 100)), (1, of(5, 9)), (2, evict), (1, of(6, 9))]);
     assert_eq!(blobs(&again), [6]);
+}
+
+#[test]
+fn files_leave_the_server_when_their_time_is_up() {
+    let day = DAY as u32;
+    let of = |n, blob| Body::File(file(Target::Copy(key(n)), blob, 9));
+    let set = |setting, days| {
+        Body::Change(State::default().change(id(1), SettingKey::Server(setting), Value::Number(days), NOW * 1000))
+    };
+    let records = [
+        (1, copy(1, T - 40 * day)),
+        (1, copy(2, T - 10 * day)),
+        (1, of(1, 1)),
+        (1, of(2, 2)),
+        (1, of(1, 3)), // of an old message and
+        (1, of(2, 3)), // of a newer one
+        (1, of(9, 4)), // its message has not come yet
+    ];
+    let expired = |changes: &[(u8, Body)]| {
+        let mut state = State::default();
+        for (author, body) in records.iter().chain(changes) {
+            state.apply(id(*author), body.clone(), NOW);
+        }
+        state.expired_blobs(NOW).into_iter().map(|blob| blob[0]).collect::<Vec<_>>()
+    };
+    assert!(expired(&[]).is_empty());
+    assert_eq!(expired(&[(1, set(Server::KeepMedia, 30))]), [1]);
+    assert_eq!(expired(&[(1, set(Server::KeepMedia, 5))]), [1, 2, 3]);
+    // Media does not outlive the copy it belongs to.
+    assert_eq!(expired(&[(1, set(Server::KeepCopies, 30)), (1, set(Server::KeepMedia, 0))]), [1]);
+    let evict = Body::Evict(Evict { blobs: vec![[1; 16]] });
+    assert!(expired(&[(1, set(Server::KeepMedia, 30)), (2, evict)]).is_empty());
+}
+
+#[test]
+fn the_last_report_of_every_device() {
+    let all =
+        [(1, Body::Report(report(T, 1))), (1, Body::Report(report(T + 5, 1))), (2, Body::Report(report(T, 1)))];
+    let mut state = all_orders(&all);
+    assert_eq!([1, 2, 3].map(|n| state.report(&id(n)).map(|report| report.at)), [Some(T + 5), Some(T), None]);
+    // A clock far ahead does not silence the device until then.
+    let ahead = Body::Report(report(T + 3 * DAY as u32, 1));
+    assert_eq!(state.apply(id(1), ahead, NOW), Outcome::Waits);
+    assert_eq!(state.report(&id(1)).unwrap().at, T + 5);
+}
+
+#[test]
+fn records_that_free_space_have_a_tag() {
+    let evict = |blob| Body::Evict(Evict { blobs: vec![[blob; 16]] });
+    let tag = |key: u8, body: &Body| crate::record::tag(&[key; 32], body);
+    assert!(tag(1, &evict(1)).is_some() && tag(1, &erase(&[1], None)).is_some());
+    assert_eq!(tag(1, &evict(1)), tag(1, &evict(1)));
+    assert_ne!(tag(1, &evict(1)), tag(1, &evict(2)));
+    assert_ne!(tag(1, &evict(1)), tag(2, &evict(1)));
+    assert_eq!(tag(1, &copy(1, 1)), None);
+    // 170 files or 600 messages fit in what is accepted when there is no room.
+    let ids: Vec<u32> = (u32::MAX - 600..u32::MAX).collect();
+    let blobs = Body::Evict(Evict { blobs: (0..170).map(|n| [n; 16]).collect() });
+    assert!([erase(&ids, None), blobs].iter().all(|body| encode(USER, body).len() <= crate::record::MAX_REMOVAL));
 }
 
 #[test]
@@ -319,7 +384,7 @@ impl Dice {
         let entity = Entity { offset: 0, length: 1 + self.roll(3), kind: EntityKind::Bold, id: None, text: None };
         let text = Text::new(words.into(), vec![entity]);
         let media = (self.roll(2) == 0).then(|| photo(kind));
-        match self.roll(15) {
+        match self.roll(16) {
             0..4 => {
                 let views = (self.roll(2) == 0).then(|| self.roll(9));
                 let content = Content { text, media, views, ..content("") };
@@ -341,6 +406,7 @@ impl Dice {
                 let target = if of_version { Target::Version(version.key()) } else { Target::Copy(message) };
                 Body::File(file(target, self.roll(6) as u8, 1 + u64::from(self.roll(2))))
             }
+            14 => Body::Report(report(T + self.roll(4), self.roll(2))),
             13 => Body::Evict(Evict { blobs: vec![[self.roll(6) as u8; 16]] }),
             _ => {
                 let key = match self.roll(3) {
@@ -409,7 +475,7 @@ fn any_order_gives_one_state() {
 /// The state made anew from its entries, each written and read.
 fn copied(state: &State) -> State {
     let mut copy = State::default();
-    for entry in state.entries() {
+    for entry in state.entries(0) {
         let mut w = Writer::new();
         entry.write(&mut w);
         let bytes = w.finish();
@@ -429,7 +495,7 @@ fn a_snapshot_keeps_what_waits_and_long_lists() {
     let later = NOW + 2 * AHEAD;
     let change = state.change(id(1), SettingKey::Ghost(Ghost::Read), Value::Number(1), later * 1000);
     assert_eq!(state.apply(id(1), Body::Change(change), NOW), Outcome::Waits);
-    assert_eq!(state.entries().count(), 4); // 1024 + 1024 + 452 ids, and what waits
+    assert_eq!(state.entries(0).count(), 4); // 1024 + 1024 + 452 ids, and what waits
     let mut copy = copied(&state);
     assert!(copy == state && copy.waiting == state.waiting);
     copy.advance(later);
@@ -473,6 +539,12 @@ fn wrong_records_are_refused() {
     refused(Body::File(file(Target::Copy(key(1)), 1, 0)));
     refused(Body::File(file(Target::Copy(MsgKey { peer: service, id: 1 }), 1, 1)));
     refused(Body::Evict(Evict { blobs: vec![] }));
+    let twice = vec![Held { kind: None, count: 1, bytes: 1 }; 2];
+    refused(Body::Report(Report { held: twice, ..report(1, 1) }));
+    refused(Body::Report(Report {
+        reached: vec![Reached { device: id(1), seq: 0, hash: [0; 32] }],
+        ..report(1, 1)
+    }));
     refused(Body::Evict(Evict { blobs: vec![[2; 16], [1; 16]] }));
     let large = Media { preview: Some(vec![0; 2049]), ..photo(MediaKind::Photo) };
     refused(Body::Copy(Copy { content: Content { media: Some(large), ..good.content.clone() }, ..good.clone() }));

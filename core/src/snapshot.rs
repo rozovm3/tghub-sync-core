@@ -124,7 +124,8 @@ impl<F: FnMut(Vec<u8>)> Packer<'_, F> {
     }
 }
 
-/// Writes the state of a scope; `out` receives the encrypted parts in order. `logs` are the heads up to which `state`
+/// Writes the state of a scope without what the server is not to keep any longer; `now` is Telegram's time in seconds,
+/// `out` receives the encrypted parts in order. `logs` are the heads up to which `state`
 /// has everything, for all devices, also removed ones. Upload the file, then write the returned announcement to the
 /// same scope, and only then register the snapshot on the server.
 pub fn write(
@@ -132,6 +133,7 @@ pub fn write(
     secret: &[u8; 32],
     logs: &[Log],
     state: &State,
+    now: u64,
     out: &mut impl FnMut(Vec<u8>),
 ) -> Result<Announcement, Error> {
     let mut covered: Vec<_> = logs
@@ -155,7 +157,7 @@ pub fn write(
         bytes: Vec::new(),
     };
     packer.add(&covered)?;
-    for entry in state.entries() {
+    for entry in state.entries(state.terms(now).0) {
         packer.add(&entry)?;
     }
     packer.flush(true)?;

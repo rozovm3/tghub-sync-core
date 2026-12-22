@@ -42,6 +42,8 @@ pub enum Purpose {
     Record,
     /// The keys of media files, which the server keeps beside them.
     MediaKey,
+    /// Tags by which the server tells records that free space: [`crate::record::tag`].
+    Tag,
 }
 
 pub(crate) fn derive<const N: usize>(secret: &[u8; 32], info: &str) -> Zeroizing<[u8; N]> {
@@ -56,6 +58,7 @@ pub fn scope_key(secret: &[u8; 32], scope: Scope, epoch: u32, purpose: Purpose) 
     let purpose = match purpose {
         Purpose::Record => "rec",
         Purpose::MediaKey => "mkey",
+        Purpose::Tag => "tag",
     };
     derive(secret, &format!("{PREFIX}{}/{epoch}/{purpose}", scope.label()))
 }
@@ -135,7 +138,7 @@ mod tests {
         for scope in Scope::ALL {
             assert_eq!(Scope::from_code(scope.code()), Some(scope));
             for epoch in [0, 1, 11] {
-                for purpose in [Purpose::Record, Purpose::MediaKey] {
+                for purpose in [Purpose::Record, Purpose::MediaKey, Purpose::Tag] {
                     assert!(seen.insert(*scope_key(&secret, scope, epoch, purpose)));
                 }
                 assert!(seen.insert(*snapshot_key(&secret, scope, epoch, &[0; 16])));

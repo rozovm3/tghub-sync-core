@@ -8,9 +8,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::cbor::{Malformed, Reader, Writer};
-use crate::crypto::sha256;
+use crate::crypto::{hkdf_sha256, sha256};
 
 const VERSION: u64 = 1;
+/// What records this version of the core understands; it grows with every new kind or value. Before writing something
+/// new, look whether every device's [`Report`] says it is understood there.
+pub const UNDERSTANDS: u32 = 1;
+/// Longest record that removes something and is still accepted when the space on the server is used up. Split longer
+/// lists.
+pub const MAX_REMOVAL: usize = 3 * 1024;
 /// Longest [`Media::preview`] and [`Media::waveform`].
 const MAX_PREVIEW: usize = 2048;
 /// Telegram's service chat, where login codes arrive: never saved, never synchronised.
@@ -478,8 +484,18 @@ structure! {
     ChatException { peer: Peer, item: Exception, }
 }
 
+code! {
+    /// How long the server keeps what is saved, in days from the saving; 0: for ever. Devices keep theirs by
+    /// [`Saving::KeepPrivate`] and the like.
+    Server {
+        KeepCopies = 0,
+        /// Not longer than the copies.
+        KeepMedia = 1,
+    }
+}
+
 variants! {
-    SettingKey { Saving(Saving) = 0, Ghost(Ghost) = 1, Exception(ChatException) = 2, }
+    SettingKey { Saving(Saving) = 0, Ghost(Ghost) = 1, Exception(ChatException) = 2, Server(Server) = 3, }
 }
 
 variants! {
@@ -493,6 +509,7 @@ impl SettingKey {
             (_, Value::Text(_)) => false,
             (Self::Saving(Saving::DeletedMark | Saving::EditedMark), _) => false,
             (Self::Saving(Saving::KeepPrivate | Saving::KeepGroups | Saving::KeepChannels), _) => true,
+            (Self::Server(_), _) => true,
             (Self::Exception(_) | Self::Ghost(Ghost::Silent), Value::Number(number)) => *number <= 2,
             (_, Value::Number(number)) => *number <= 1,
         }
@@ -583,6 +600,34 @@ structure! {
 }
 
 structure! {
+    /// How far a device has read a log.
+    #[derive(Copy)]
+    Reached { device: [u8; 16], seq: u64, hash: [u8; 32], }
+}
+
+structure! {
+    /// What a device holds itself; no kind of media: text.
+    #[derive(Copy)]
+    Held { kind: Option<MediaKind>, count: u32, bytes: u64, }
+}
+
+structure! {
+    /// Written by every device in use once a day. Only the last one of each device matters.
+    ///
+    /// It shows the others that the device is there and what it has read, so the server cannot keep records or links
+    /// from one of them unnoticed.
+    Report {
+        /// By Telegram's clock. The first field: the later report is the greater.
+        at: u32,
+        /// [`UNDERSTANDS`] of that device.
+        understands: u32,
+        /// All logs but those of removed devices.
+        reached: Vec<Reached>,
+        held: Vec<Held>,
+    }
+}
+
+structure! {
     /// The author has written a snapshot of the scope this record is in: see [`crate::snapshot`].
     Announcement {
         blob: [u8; 16],
@@ -604,6 +649,7 @@ variants! {
         Snapshot(Announcement) = 8,
         File(File) = 9,
         Evict(Evict) = 10,
+        Report(Report) = 11,
     }
 }
 
@@ -619,7 +665,7 @@ impl Body {
             Self::Seen(seen) => &seen.peer,
             Self::Change(Change { key: SettingKey::Exception(exception), .. }) => &exception.peer,
             Self::File(file) => &file.target.message().peer,
-            Self::Change(_) | Self::Snapshot(_) | Self::Evict(_) => return None,
+            Self::Change(_) | Self::Snapshot(_) | Self::Evict(_) | Self::Report(_) => return None,
         })
     }
 
@@ -649,6 +695,11 @@ impl Body {
                 Self::Seen(seen) => seen.id > 0 && seen.root != Some(0),
                 Self::Snapshot(_) => true,
                 Self::File(file) => file.target.message().id > 0 && file.size > 0,
+                Self::Report(report) => {
+                    report.reached.is_sorted_by(|a, b| a.device < b.device)
+                        && report.reached.iter().all(|reached| reached.seq > 0)
+                        && report.held.is_sorted_by(|a, b| a.kind < b.kind)
+                }
                 Self::Evict(evict) => !evict.blobs.is_empty() && evict.blobs.is_sorted_by(|a, b| a < b),
                 Self::Change(change) => {
                     // Whoever has seen a change dates its own later. So nobody can claim to have seen the future and
@@ -659,6 +710,21 @@ impl Body {
                 }
             }
     }
+}
+
+/// The tag to upload with a record that erases or evicts; `None` for any other. The server accepts such a record even
+/// when the space is used up, and tells a new one from a repetition by the tag, which says nothing about what is
+/// removed. `key`: [`crate::keys::Purpose::Tag`] of the epoch the record is written in.
+pub fn tag(key: &[u8; 32], body: &Body) -> Option<[u8; 16]> {
+    match body {
+        Body::EraseMessages(_) | Body::EraseVersions(_) | Body::EraseMedia(_) | Body::Evict(_) => {}
+        _ => return None,
+    }
+    let mut w = Writer::new();
+    body.write(&mut w);
+    let mut tag = [0; 16];
+    hkdf_sha256(&[], key, &sha256(&w.finish()), &mut tag).ok()?;
+    Some(tag)
 }
 
 /// The plaintext of an envelope with `body`, for the Telegram account `user`.

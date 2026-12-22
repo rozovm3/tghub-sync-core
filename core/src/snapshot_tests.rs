@@ -5,7 +5,8 @@ use crate::envelope::{Accepted, Envelope};
 use crate::keys::Purpose;
 use crate::keys::scope_key;
 use crate::record::{
-    Body, Content, Copy, EraseMessages, MsgKey, Peer, PeerKind, Text, decode as read_record, encode, flags,
+    Body, Content, Copy, EraseMessages, MsgKey, Peer, PeerKind, Server, SettingKey, Text, Value,
+    decode as read_record, encode, flags,
 };
 use alloc::string::String;
 use std::vec;
@@ -41,7 +42,7 @@ fn copy(id: u32, words: String) -> Body {
 
 fn write_all(place: &Place, logs: &[Log], state: &State) -> (Vec<Vec<u8>>, Announcement) {
     let mut parts = Vec::new();
-    let announcement = write(place, &SECRET, logs, state, &mut |part| parts.push(part)).unwrap();
+    let announcement = write(place, &SECRET, logs, state, NOW, &mut |part| parts.push(part)).unwrap();
     (parts, announcement)
 }
 
@@ -142,6 +143,25 @@ fn large_snapshots_have_several_parts() {
     let (empty, _) = write_all(&here, &[], &State::default());
     assert_eq!(empty.iter().map(Vec::len).collect::<Vec<_>>(), [LAST + blob::TAG]);
     assert!(read_all(here, &empty).unwrap().state == State::default());
+}
+
+/// The device that writes it keeps what a new one no longer gets.
+#[test]
+fn old_copies_are_left_out() {
+    let chain = genesis(false);
+    let mut state = State::default();
+    state.apply(id(1), copy(1, "text".into()), NOW); // saved long ago
+    let erase = Body::EraseMessages(EraseMessages { peer: PEER, ids: vec![2], until: None });
+    state.apply(id(1), erase, NOW);
+    let read = |state: &State| read_all(place(&chain), &write_all(&place(&chain), &[], state).0).unwrap().state;
+    let message = |id| MsgKey { peer: PEER, id };
+    assert!(read(&state).item(&message(1)).is_some());
+    let key = SettingKey::Server(Server::KeepCopies);
+    let change = state.change(id(1), key, Value::Number(30), NOW * 1000);
+    state.apply(id(1), Body::Change(change), NOW);
+    let started = read(&state);
+    assert!(state.item(&message(1)).is_some() && started.item(&message(1)).is_none());
+    assert!(started.is_erased(&message(2)));
 }
 
 #[test]

@@ -46,6 +46,19 @@ fn bad_padding_is_refused() {
 }
 
 #[test]
+fn what_others_have_read_is_compared() {
+    let chain = genesis(false);
+    let mut log = Log::new(id(1));
+    write(&mut log, &chain, Scope::Main, b"1");
+    let reached = |seq, hash| log.compare(&Reached { device: id(1), seq, hash });
+    assert_eq!(reached(1, log.head.hash), Comparison::Same);
+    assert_eq!(reached(1, [0; 32]), Comparison::Fork);
+    assert_eq!(reached(2, [0; 32]), Comparison::Ahead);
+    let further = Log { head: LogHead { seq: 3, hash: [3; 32] }, ..log.clone() };
+    assert_eq!(further.compare(&Reached { device: id(1), seq: 1, hash: log.head.hash }), Comparison::Behind);
+}
+
+#[test]
 fn order_is_enforced() {
     let chain = genesis(false);
     let mut mine = Log::new(id(1));

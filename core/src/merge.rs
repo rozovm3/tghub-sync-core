@@ -18,6 +18,7 @@ use crate::record::*;
 const AHEAD: u64 = 24 * 60 * 60;
 /// Deletions that my own clearing of a chat causes reach other devices up to this long before its recorded time.
 const CLEAR_SLACK: u32 = 2 * 60;
+const DAY: u64 = 24 * 60 * 60;
 
 /// Most ids in one record of [`State::entries`].
 const GROUP: usize = 1024;
@@ -39,7 +40,9 @@ variants! {
 impl Entry {
     pub(crate) fn valid(&self) -> bool {
         match self {
-            Self::Record(body) => body.valid() && !matches!(body, Body::Change(_) | Body::Snapshot(_)),
+            Self::Record(body) => {
+                body.valid() && !matches!(body, Body::Change(_) | Body::Report(_) | Body::Snapshot(_))
+            }
             Self::Authored(authored) => authored.body.valid() && !matches!(authored.body, Body::Snapshot(_)),
             Self::Kinds(kinds) => !kinds.kinds.is_empty() && kinds.kinds.is_sorted_by(|a, b| a < b),
         }
@@ -136,6 +139,7 @@ pub struct State {
     /// Uploads of each target, usually one: devices that were apart may have uploaded the same twice.
     files: BTreeMap<Target, BTreeMap<Id, File>>,
     evicted: BTreeSet<Id>,
+    reports: BTreeMap<Id, Report>,
     seen: BTreeMap<(Peer, Option<u32>), u32>,
     settings: BTreeMap<SettingKey, Register>,
     waiting: Vec<(Id, Body)>,
@@ -157,6 +161,7 @@ impl PartialEq for State {
             && self.cleared == other.cleared
             && self.files == other.files
             && self.evicted == other.evicted
+            && self.reports == other.reports
             && self.seen == other.seen
             && self.settings == other.settings
     }
@@ -176,6 +181,7 @@ impl State {
             | Body::EraseVersions(EraseVersions { until: Some(until), .. })
             | Body::EraseMedia(EraseMedia { until: Some(until), .. }) => ahead(*until),
             Body::Change(change) => change.stamp.ms / 1000 > now + AHEAD,
+            Body::Report(report) => ahead(report.at),
             _ => false,
         };
         if waits {
@@ -239,6 +245,11 @@ impl State {
             }
             Body::File(file) => self.file(file),
             Body::Evict(evict) => self.evicted.extend(evict.blobs),
+            Body::Report(report) => {
+                if self.reports.get(&author).is_none_or(|known| report > *known) {
+                    self.reports.insert(author, report);
+                }
+            }
             // Concerns only a device that starts from it.
             Body::Snapshot(_) => {}
         }
@@ -374,7 +385,8 @@ impl State {
 
     /// The shortest set of records that gives this state, what waits included: applied to an empty state they make the
     /// same one, applied to any other they join the two. What is erased comes first, so that it is never built up.
-    pub(crate) fn entries(&self) -> impl Iterator<Item = Entry> {
+    /// Copies and versions saved before `from` are left out.
+    pub(crate) fn entries(&self, from: u32) -> impl Iterator<Item = Entry> {
         let message = |key: &MsgKey| (key.peer, key.id);
         let dead = grouped(self.dead.iter().map(message))
             .map(|(peer, ids)| Body::EraseMessages(EraseMessages { peer, ids, until: None }));
@@ -395,7 +407,7 @@ impl State {
         let cleared = self.cleared.iter().cloned().map(Body::OwnClear);
         let seen =
             self.seen.iter().map(|((peer, root), id)| Body::Seen(Seen { peer: *peer, root: *root, id: *id }));
-        let copies = self.items.iter().flat_map(|(key, item)| {
+        let copies = self.items.iter().filter(move |(_, item)| item.captured >= from).flat_map(|(key, item)| {
             let Item { captured, flags, content, .. } = item.clone();
             let own = content.media.as_ref().map(|media| media.kind);
             let kinds: Vec<_> = item.kinds.iter().copied().filter(|kind| Some(*kind) != own).collect();
@@ -403,8 +415,12 @@ impl State {
             let copy = Body::Copy(Copy { key: *key, captured, flags, content });
             [Some(Entry::Record(copy)), kinds].into_iter().flatten()
         });
-        let versions = self.versions.values().cloned().map(Body::Version);
-        let files = self.files.values().flat_map(|uploads| uploads.values().cloned().map(Body::File));
+        let versions = self.versions.values().filter(move |version| version.captured >= from);
+        let versions = versions.cloned().map(Body::Version);
+        // The file may have come before the message.
+        let kept = move |target: &Target| self.captured(target).is_none_or(|captured| captured >= from);
+        let files = self.files.iter().filter(move |(target, _)| kept(target)).map(|(_, uploads)| uploads);
+        let files = files.flat_map(|uploads| uploads.values().cloned().map(Body::File));
         let mut evicted = self.evicted.iter().copied();
         let evicted = core::iter::from_fn(move || {
             let blobs: Vec<_> = evicted.by_ref().take(GROUP).collect();
@@ -412,12 +428,15 @@ impl State {
         });
         let versions = versions.chain(files).chain(evicted);
         let settings = self.settings.iter().flat_map(|(key, register)| register.changes(key));
+        let reports = self.reports.iter().map(|(author, report)| {
+            Entry::Authored(Authored { author: *author, body: Body::Report(report.clone()) })
+        });
         let waiting =
             self.waiting.iter().cloned().map(|(author, body)| Entry::Authored(Authored { author, body }));
 
         let first = dead.chain(erased).chain(dead_versions).chain(erased_versions).chain(dead_media);
         let first = first.chain(erased_media).chain(cleared).chain(seen).map(Entry::Record);
-        first.chain(copies).chain(versions.map(Entry::Record)).chain(settings).chain(waiting)
+        first.chain(copies).chain(versions.map(Entry::Record)).chain(settings).chain(reports).chain(waiting)
     }
 
     pub(crate) fn join(&mut self, entry: Entry, now: u64) {
@@ -439,7 +458,7 @@ impl State {
 
     /// Joins the state of a snapshot into what this device already has. `now` as in [`State::apply`].
     pub fn merge(&mut self, other: &State, now: u64) {
-        for entry in other.entries() {
+        for entry in other.entries(0) {
             self.join(entry, now);
         }
     }
@@ -484,6 +503,44 @@ impl State {
     pub fn stored_blobs(&self) -> BTreeSet<Id> {
         let files = self.files.keys().filter_map(|target| self.file_of(target));
         files.filter(|(_, stored)| *stored).map(|(file, _)| file.blob).collect()
+    }
+
+    fn captured(&self, target: &Target) -> Option<u32> {
+        match target {
+            Target::Copy(key) => self.items.get(key).map(|item| item.captured),
+            Target::Version(key) => self.versions.get(key).map(|version| version.captured),
+        }
+    }
+
+    /// What was saved before these moments is to leave the server: copies with versions, and media. 0: nothing.
+    pub(crate) fn terms(&self, now: u64) -> (u32, u32) {
+        let term = |setting| match self.setting(&SettingKey::Server(setting)) {
+            Some(Value::Number(days)) if *days > 0 => {
+                u32::try_from(now.saturating_sub(u64::from(*days) * DAY)).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        };
+        let copies = term(Server::KeepCopies);
+        (copies, copies.max(term(Server::KeepMedia)))
+    }
+
+    /// Files whose time on the server is up, by the [`Server`] settings. Any device that has read every log writes an
+    /// [`Evict`] for them once a day and deletes them. Copies and versions need nothing of the kind: they are left out
+    /// of the next snapshot, so with a term set one must be written now and then even if little is new.
+    pub fn expired_blobs(&self, now: u64) -> BTreeSet<Id> {
+        let (_, term) = self.terms(now);
+        let (mut expired, mut kept) = (BTreeSet::new(), BTreeSet::new());
+        for (target, uploads) in &self.files {
+            let old = self.captured(target).is_some_and(|captured| captured < term);
+            let side = if old { &mut expired } else { &mut kept };
+            side.extend(uploads.keys().filter(|blob| !self.evicted.contains(*blob)));
+        }
+        &expired - &kept
+    }
+
+    /// The last report of a device. Those of removed devices stay, so look at the chain first.
+    pub fn report(&self, device: &Id) -> Option<&Report> {
+        self.reports.get(device)
     }
 
     /// A file on the server with this SHA-256, to be named again rather than uploaded again.

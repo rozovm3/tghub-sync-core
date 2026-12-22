@@ -9,6 +9,7 @@ use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::{self, Chain, Comparison, Hash, Id, LogHead, read_epoch, read_scope};
 use crate::crypto::{ed25519_sign, ed25519_verify, sha256, xchacha_open, xchacha_seal};
 use crate::keys::Scope;
+use crate::record::Reached;
 
 const VERSION: u64 = 1;
 const RECORD_DOMAIN: &[u8] = b"tghub-sync/v1/rec";
@@ -209,6 +210,18 @@ impl Log {
             prev: self.head.hash,
             chain: chain.head(),
         })
+    }
+
+    /// Compares this log with how far another device says it has read it. `Ahead`: the other one has more, so unless
+    /// it can be fetched now, the server is holding it back. `Behind` may also hide a difference: only the last hash is
+    /// kept.
+    pub fn compare(&self, reached: &Reached) -> Comparison {
+        match reached.seq.cmp(&self.head.seq) {
+            core::cmp::Ordering::Greater => Comparison::Ahead,
+            core::cmp::Ordering::Less => Comparison::Behind,
+            core::cmp::Ordering::Equal if reached.hash == self.head.hash => Comparison::Same,
+            core::cmp::Ordering::Equal => Comparison::Fork,
+        }
     }
 
     /// Verifies the next envelope against the chain and the log, and moves past it. On an error nothing changes.
