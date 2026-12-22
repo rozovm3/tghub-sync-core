@@ -485,6 +485,11 @@ impl Signed {
     }
 }
 
+/// Who has signed a link. Says nothing about the signatures: only of a link that [`Chain::apply`] has accepted.
+pub fn signers(link: &[u8]) -> Result<Vec<Party>, Malformed> {
+    Ok(Signed::read(link)?.signers.into_iter().map(|(party, _)| party).collect())
+}
+
 // ---------------------------------------------------------------- state
 
 #[derive(Debug, Clone, PartialEq, Eq)]

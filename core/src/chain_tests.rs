@@ -126,6 +126,8 @@ const NO_LOG: LogHead = LogHead { seq: 0, hash: [0; 32] };
 #[test]
 fn genesis_is_checked() {
     let chain = genesis(true);
+    assert_eq!(signers(&genesis_link(true)), Ok(vec![device(1)]));
+    assert_eq!(signers(&genesis_link(true)[1..]), Err(Malformed));
     assert_eq!((chain.epoch(Scope::Main), chain.epoch(Scope::Sensitive)), (Some(0), Some(0)));
     assert!(chain.is_member(&id(1), Scope::Sensitive));
     assert!(chain.is_secret(Scope::Main, 0, &secret(0)));
