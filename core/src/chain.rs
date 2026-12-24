@@ -26,7 +26,8 @@ pub const SEALED: usize = 80;
 /// Devices connected at once. What the server keeps grows with their square, and a stolen device must not be able to
 /// flood the space. Resetting by the recovery key removes all of them first, so it always has room.
 pub const MAX_DEVICES: usize = 32;
-/// A device may disconnect others only this long after it joined.
+/// A device may connect or disconnect others only this long after it joined; the first one may connect them at once.
+/// Otherwise a new device could connect another one for each that is removed, and there would be no end to it.
 pub const MATURITY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How far ahead of the verifier's clock (Telegram's time) a link may be dated.
 pub const CLOCK_SKEW_MS: u64 = 10 * 60 * 1000;
@@ -96,7 +97,7 @@ pub enum Party {
 }
 
 /// The secret of an earlier epoch, wrapped with [`crate::keys::wrap_previous`]: of the newest one whose secret the author
-/// has. That is not always the one before, because a member may have been left out of it. Whoever opens it checks it with
+/// has. That is not always the one before, because a member may have been given a wrong one. Whoever opens it checks it with
 /// [`Chain::is_secret`], since the chain cannot, and warns if it is wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Previous {
@@ -104,7 +105,7 @@ pub struct Previous {
     pub wrapped: [u8; WRAPPED],
 }
 
-/// A new epoch of a scope: its secret sealed to every member that may read on, [`commitment`] to it, and the way to the
+/// A new epoch of a scope: its secret sealed to every member, [`commitment`] to it, and the way to the
 /// earlier ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotation {
@@ -144,10 +145,15 @@ pub enum Body {
         device: DeviceKeys,
     },
     /// `log` is where the target's log ends for everyone: what it writes later is refused, whatever chain head it
-    /// claims to have seen. Of a device that has left already this only lowers the end, without new epochs.
+    /// claims to have seen. Of a device that has left already this only lowers the end, without new epochs, or says that
+    /// it has not been trusted.
+    ///
+    /// `since`: whoever signs this does not trust the target since then, in milliseconds. So the others know which of the
+    /// links it has signed itself are worth nothing.
     Revoke {
         target: Id,
         reason: RevokeReason,
+        since: Option<u64>,
         log: LogHead,
         rotations: Vec<Rotation>,
     },
@@ -350,8 +356,12 @@ impl Body {
                 w.uint(1).array(1);
                 write_device(w, device);
             }
-            Body::Revoke { target, reason, log, rotations } => {
-                w.uint(2).array(4).bytes(target).uint(matches!(reason, RevokeReason::SessionEnded).into());
+            Body::Revoke { target, reason, since, log, rotations } => {
+                w.uint(2).array(5).bytes(target).uint(matches!(reason, RevokeReason::SessionEnded).into());
+                match since {
+                    Some(since) => w.uint(*since),
+                    None => w.null(),
+                };
                 write_log(w, log);
                 write_rotations(w, rotations);
             }
@@ -406,7 +416,7 @@ impl Body {
                 Body::AddDevice { device: read_device(r)? }
             }
             2 => {
-                r.tuple(4)?;
+                r.tuple(5)?;
                 Body::Revoke {
                     target: r.fixed()?,
                     reason: match r.uint()? {
@@ -414,6 +424,7 @@ impl Body {
                         1 => RevokeReason::SessionEnded,
                         _ => return Err(Malformed),
                     },
+                    since: if r.null() { None } else { Some(r.uint()?) },
                     log: read_log(r)?,
                     rotations: read_rotations(r)?,
                 }
@@ -546,6 +557,8 @@ pub struct Left {
     /// When, in milliseconds: see [`crate::merge::State::follow`].
     pub at: u64,
     pub log: LogHead,
+    /// It has not been trusted since then: the earliest moment a link has named.
+    pub since: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,6 +566,8 @@ pub struct Device {
     pub keys: DeviceKeys,
     pub joined_seq: u64,
     pub joined_at: u64,
+    /// The device that connected it. `None`: it began the space, or took it back with the recovery key.
+    pub by: Option<Id>,
     pub left: Option<Left>,
     /// Changes of membership in `Sensitive`: the link and whether the device is a member from it on.
     sensitive: Vec<(u64, bool)>,
@@ -605,6 +620,9 @@ pub enum Comparison {
 pub struct Chain {
     pub account: Id,
     pub recovery: Option<RecoveryKeys>,
+    /// The device that has brought it. A key that takes the place of another by its own signature is no better than that
+    /// one. `None`: it came with the space.
+    brought: Option<Id>,
     devices: Vec<Device>,
     epochs: [Vec<Epoch>; 2],
     hashes: Vec<Hash>,
@@ -641,12 +659,13 @@ impl Chain {
         let mut chain = Self {
             account,
             recovery,
+            brought: None,
             devices: Vec::new(),
             epochs: [Vec::new(), Vec::new()],
             hashes: Vec::new(),
             at,
         };
-        chain.join(device, 0, at, true)?;
+        chain.join(device, 0, at, None)?;
         chain.rotate(rotations, 0, &Scope::ALL)?;
         chain.require_rotated(&Scope::ALL, 0)?;
         chain.hashes.push(sha256(bytes));
@@ -813,24 +832,38 @@ impl Chain {
         match body {
             Body::Genesis { .. } => return Err(Error::State),
             Body::AddDevice { device } => {
-                let [Party::Device(_)] = signers else { return Err(Error::Unauthorized) };
-                self.join(device, seq, at, false)?;
+                let [signer @ Party::Device(by)] = signers else { return Err(Error::Unauthorized) };
+                if self.device(by).is_some_and(|device| device.by.is_some()) {
+                    self.mature(signer, at)?;
+                }
+                self.join(device, seq, at, Some(*by))?;
             }
-            Body::Revoke { target, reason, log, rotations } => {
+            Body::Revoke { target, reason, since, log, rotations } => {
                 let [signer] = signers else { return Err(Error::Unauthorized) };
                 if *signer == Party::Device(target) {
                     return Err(Error::Unauthorized);
                 }
                 let gone = self.device(&target).ok_or(Error::State)?.left.is_some();
-                if gone || reason == RevokeReason::User {
+                if gone || reason == RevokeReason::User || since.is_some() {
                     self.mature(signer, at)?;
                 }
-                if gone {
-                    if !rotations.is_empty() || !self.lower(&target, log) {
-                        return Err(Error::State);
-                    }
-                } else {
+                if since.is_some_and(|since| since > at) {
+                    return Err(Error::State);
+                }
+                if !gone {
                     self.remove_with_new_epochs(&target, log, rotations, signer, seq, at)?;
+                } else if !rotations.is_empty() {
+                    return Err(Error::State);
+                }
+                let earlier = self.suspect(&target, since);
+                if gone && !self.lower(&target, log) && !(earlier && self.ends_at(&target, log)) {
+                    return Err(Error::State);
+                }
+                let suspect = self.brought.is_some_and(|id| self.is_suspect(&id));
+                if self.recovery.is_some() && since.is_some() && suspect {
+                    (self.recovery, self.brought) = (None, None);
+                    // It opens the epochs in use.
+                    Scope::ALL.into_iter().for_each(|scope| self.set_due(scope, seq));
                 }
             }
             Body::Reset { device, logs, rotations } => {
@@ -844,7 +877,7 @@ impl Chain {
                         logs.binary_search_by_key(&device.keys.id, |(id, _)| *id).ok().map(|at| logs[at].1);
                     left += usize::from(named.is_some());
                     match (&mut device.left, named) {
-                        (None, Some(log)) => device.left = Some(Left { seq, at, log }),
+                        (None, Some(log)) => device.left = Some(Left { seq, at, log, since: None }),
                         // A connected device was forgotten.
                         (None, None) => return Err(Error::State),
                         (Some(left), _) => {
@@ -859,7 +892,7 @@ impl Chain {
                 if left != logs.len() {
                     return Err(Error::State);
                 }
-                self.join(device, seq, at, true)?;
+                self.join(device, seq, at, None)?;
                 self.rotate(rotations, seq, &Scope::ALL)?;
                 self.require_rotated(&Scope::ALL, seq)?;
             }
@@ -947,6 +980,9 @@ impl Chain {
                 if self.recovery.is_some() {
                     Scope::ALL.into_iter().for_each(|scope| self.set_due(scope, seq));
                 }
+                if let [Party::Device(id)] = signers {
+                    self.brought = Some(*id);
+                }
                 self.recovery = recovery;
             }
         }
@@ -971,7 +1007,7 @@ impl Chain {
         }
     }
 
-    fn join(&mut self, keys: DeviceKeys, seq: u64, at: u64, sensitive: bool) -> Result<(), Error> {
+    fn join(&mut self, keys: DeviceKeys, seq: u64, at: u64, by: Option<Id>) -> Result<(), Error> {
         // Ids and keys are never reused, not even those of devices that left.
         let reused = self.devices.iter().any(|device| {
             device.keys.id == keys.id || device.keys.sign == keys.sign || device.keys.seal == keys.seal
@@ -979,8 +1015,8 @@ impl Chain {
         if reused || self.active(seq).count() >= MAX_DEVICES {
             return Err(Error::State);
         }
-        let sensitive = if sensitive { [(seq, true)].into() } else { Vec::new() };
-        self.devices.push(Device { keys, joined_seq: seq, joined_at: at, left: None, sensitive });
+        let sensitive = if by.is_none() { [(seq, true)].into() } else { Vec::new() };
+        self.devices.push(Device { keys, joined_seq: seq, joined_at: at, by, left: None, sensitive });
         Ok(())
     }
 
@@ -988,7 +1024,7 @@ impl Chain {
         let device = self.devices.iter_mut().find(|device| device.keys.id == *id && device.left.is_none());
         let device = device.ok_or(Error::State)?;
         let sensitive = device.member_at(Scope::Sensitive, seq);
-        device.left = Some(Left { seq, at, log });
+        device.left = Some(Left { seq, at, log, since: None });
         self.set_due(Scope::Main, seq);
         if sensitive {
             self.set_due(Scope::Sensitive, seq);
@@ -1002,6 +1038,38 @@ impl Chain {
         let Some(left) = left.filter(|left| log.seq < left.log.seq) else { return false };
         left.log = log;
         true
+    }
+
+    fn ends_at(&self, id: &Id, log: LogHead) -> bool {
+        self.device(id).and_then(|device| device.left.as_ref()).is_some_and(|left| left.log == log)
+    }
+
+    /// Whether this is an earlier moment than was known.
+    fn suspect(&mut self, id: &Id, since: Option<u64>) -> bool {
+        let left = self.devices.iter_mut().find(|device| device.keys.id == *id).and_then(|d| d.left.as_mut());
+        let (Some(left), Some(since)) = (left, since) else { return false };
+        let earlier = left.since.is_none_or(|known| since < known);
+        if earlier {
+            left.since = Some(since);
+        }
+        earlier
+    }
+
+    /// Whether a device is not trusted: a link has said so, or one that was not trusted by then has connected it. A
+    /// recovery key that such a device has brought is void, whenever that was: whoever has stolen the device would have
+    /// it, go on reading with it, and take the space back. As any device can say this of another, only a key that came with
+    /// the space is safe from that.
+    fn is_suspect(&self, id: &Id) -> bool {
+        let (mut next, mut joined) = (self.device(id), u64::MAX);
+        while let Some(device) = next {
+            let since = device.left.as_ref().and_then(|left| left.since);
+            // It dates its links itself, and may be wrong by so much.
+            if since.is_some_and(|since| joined.saturating_add(CLOCK_SKEW_MS) >= since) {
+                return true;
+            }
+            (next, joined) = (device.by.and_then(|by| self.device(&by)), device.joined_at.min(joined));
+        }
+        false
     }
 
     /// Removes `target`; the signer gives new epochs of every scope it can. If the target held `Sensitive` and the
@@ -1044,9 +1112,9 @@ impl Chain {
         }
     }
 
-    /// Adds the new epochs of a link: only of `allowed` scopes, each numbered next, sealed to members as they are
-    /// after the link and, if there is a recovery key, always to it too. A member may be left out (its Telegram
-    /// session has ended), an outsider may not be let in.
+    /// Adds the new epochs of a link: only of `allowed` scopes, each numbered next, sealed to exactly the members as
+    /// they are after the link and, if there is a recovery key, to it too. Nobody can be left out unseen: whoever is
+    /// not to read on has to be removed.
     fn rotate(&mut self, rotations: Vec<Rotation>, seq: u64, allowed: &[Scope]) -> Result<(), Error> {
         self.start_epochs(rotations, seq, allowed, false)
     }
@@ -1084,7 +1152,8 @@ impl Chain {
                 }
                 to.push(*party);
             }
-            if to.is_empty() || (self.recovery.is_some() && !to.contains(&Party::Recovery)) {
+            let everyone = self.members(scope, seq).all(|device| to.contains(&Party::Device(device.keys.id)));
+            if to.is_empty() || !everyone || (self.recovery.is_some() && !to.contains(&Party::Recovery)) {
                 return Err(Error::State);
             }
             self.epochs[scope as usize].push(Epoch { seq, number: epoch, commitment, due: false });

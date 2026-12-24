@@ -108,7 +108,7 @@ pub(crate) fn add(chain: &mut Chain, now: u64, n: u8, by: Party) -> Result<(), E
 }
 
 pub(crate) fn revoke(n: u8, reason: RevokeReason, log: LogHead, rotations: Vec<Rotation>) -> Body {
-    Body::Revoke { target: id(n), reason, log, rotations }
+    Body::Revoke { target: id(n), reason, since: None, log, rotations }
 }
 
 fn main_to(epoch: u32, to: &[Party]) -> Vec<Rotation> {
@@ -119,7 +119,7 @@ fn main_to(epoch: u32, to: &[Party]) -> Vec<Rotation> {
 fn three(with_recovery: bool) -> (Chain, u64) {
     let mut chain = genesis(with_recovery);
     add(&mut chain, START + HOUR, 2, device(1)).unwrap();
-    add(&mut chain, START + HOUR, 3, device(2)).unwrap();
+    add(&mut chain, START + HOUR, 3, device(1)).unwrap();
     (chain, START + 30 * HOUR)
 }
 
@@ -154,13 +154,16 @@ fn genesis_is_checked() {
 }
 
 #[test]
-fn young_devices_add_but_do_not_disconnect() {
+fn young_devices_neither_connect_nor_disconnect_others() {
     let mut chain = genesis(false);
+    // The first one may at once.
     add(&mut chain, START, 2, device(1)).unwrap();
-    add(&mut chain, START, 3, device(2)).unwrap();
+    add(&mut chain, START, 3, device(1)).unwrap();
     let body = || revoke(3, RevokeReason::User, NO_LOG, main_to(1, &[device(1), device(2)]));
     let day = START + MATURITY_MS;
     assert_eq!(step(&mut chain, day - 1, body(), &[device(2)]), Err(Error::TooYoung));
+    assert_eq!(add(&mut chain, day - 1, 4, device(2)), Err(Error::TooYoung));
+    add(&mut chain.clone(), day, 4, device(2)).unwrap();
     step(&mut chain, day, body(), &[device(2)]).unwrap();
     assert_eq!(chain.epoch(Scope::Main), Some(1));
     assert!(!chain.is_member(&id(3), Scope::Main));
@@ -206,13 +209,15 @@ fn revocation_is_final_and_brings_a_new_epoch() {
         step(&mut chain, now, revoke(3, RevokeReason::User, NO_LOG, rotations), &[device(2)])
     };
     assert_eq!(try_revoke(vec![]), Err(Error::State)); // no new epoch
-    let cut = vec![Rotation { previous: None, ..rotation(Scope::Main, 1, &[device(1)]) }];
+    let both = &[device(1), device(2)];
+    let cut = vec![Rotation { previous: None, ..rotation(Scope::Main, 1, both) }];
     assert_eq!(try_revoke(cut), Err(Error::State)); // the earlier secrets would be out of reach
-    assert_eq!(try_revoke(main_to(0, &[device(1)])), Err(Error::State)); // the old one again
-    assert_eq!(try_revoke(main_to(2, &[device(1)])), Err(Error::State)); // one skipped
-    assert_eq!(try_revoke(main_to(1, &[device(1), device(3)])), Err(Error::State)); // sealed to the target
-    assert_eq!(try_revoke(main_to(1, &[device(1), device(1)])), Err(Error::State));
-    let outsider = [main_to(1, &[device(1)]), vec![rotation(Scope::Sensitive, 1, &[device(1)])]].concat();
+    assert_eq!(try_revoke(main_to(0, both)), Err(Error::State)); // the old one again
+    assert_eq!(try_revoke(main_to(2, both)), Err(Error::State)); // one skipped
+    assert_eq!(try_revoke(main_to(1, &[device(1), device(2), device(3)])), Err(Error::State)); // sealed to the target
+    assert_eq!(try_revoke(main_to(1, &[device(2)])), Err(Error::State)); // a member left out
+    assert_eq!(try_revoke(main_to(1, &[device(1), device(2), device(1)])), Err(Error::State));
+    let outsider = [main_to(1, both), vec![rotation(Scope::Sensitive, 1, &[device(1)])]].concat();
     assert_eq!(try_revoke(outsider), Err(Error::State)); // device 2 is not a member of `Sensitive`
 
     let mut chain = chain.clone();
@@ -231,7 +236,7 @@ fn revocation_is_final_and_brings_a_new_epoch() {
 #[test]
 fn nobody_revokes_itself_as_another() {
     let (mut chain, now) = three(false);
-    let body = revoke(2, RevokeReason::User, NO_LOG, main_to(1, &[device(1)]));
+    let body = revoke(2, RevokeReason::User, NO_LOG, main_to(1, &[device(1), device(3)]));
     assert_eq!(step(&mut chain, now, body, &[device(2)]), Err(Error::Unauthorized));
     step(&mut chain, now, Body::SelfRemove { log: NO_LOG }, &[device(2)]).unwrap();
     // Nobody writes until a remaining device gives a new epoch.
@@ -246,7 +251,8 @@ fn rotation_belongs_to_members() {
     let sensitive = || vec![rotation(Scope::Sensitive, 1, &[device(1)])];
     assert_eq!(step(&mut chain, now, Body::Rotate { rotations: sensitive() }, &[device(2)]), Err(Error::State));
     assert_eq!(step(&mut chain, now, Body::Rotate { rotations: vec![] }, &[device(1)]), Err(Error::State));
-    let twice = vec![rotation(Scope::Main, 1, &[device(1)]), rotation(Scope::Main, 2, &[device(1)])];
+    let all = [device(1), device(2), device(3)];
+    let twice = vec![rotation(Scope::Main, 1, &all), rotation(Scope::Main, 2, &all)];
     assert_eq!(step(&mut chain, now, Body::Rotate { rotations: twice }, &[device(1)]), Err(Error::State));
     step(&mut chain, now, Body::Rotate { rotations: sensitive() }, &[device(1)]).unwrap();
 }
@@ -386,11 +392,12 @@ fn only_the_recovery_key_replaces_itself() {
     let by_key = new(&chain, &[(Party::Recovery, &seed(RECOVERY))]);
     assert_eq!(chain.apply(&by_key, now), Ok(Applied::New));
     assert_eq!(Scope::ALL.map(|scope| chain.epoch(scope)), [None, None]);
-    let rotations = main_to(1, &[device(1), Party::Recovery]);
+    let all = [device(1), device(2), device(3), Party::Recovery];
+    let rotations = main_to(1, &all);
     step(&mut chain, now, Body::Rotate { rotations }, &[device(1)]).unwrap();
     assert_eq!(chain.epoch(Scope::Main), Some(1));
     // The old key is worth nothing now.
-    let body = Body::Rotate { rotations: main_to(2, &[device(1), Party::Recovery]) };
+    let body = Body::Rotate { rotations: main_to(2, &all) };
     assert_eq!(step(&mut chain, now, body, &[Party::Recovery]), Err(Error::Unauthorized));
 }
 
@@ -471,13 +478,13 @@ fn the_log_of_a_device_that_left_can_be_ended_earlier() {
     }
 }
 
-/// A device may start an epoch and leave the others out. They go on from the last one they know.
+/// A device may start an epoch and give the others a wrong secret. They go on from the last one they know.
 #[test]
 fn a_new_epoch_leads_to_any_earlier_one() {
     let mut chain = genesis(false);
     let now = START + 30 * HOUR;
     add(&mut chain, now, 2, device(1)).unwrap();
-    step(&mut chain, now, Body::Rotate { rotations: main_to(1, &[device(2)]) }, &[device(2)]).unwrap();
+    step(&mut chain, now, Body::Rotate { rotations: main_to(1, &[device(1), device(2)]) }, &[device(2)]).unwrap();
     let to = |epoch| {
         let wrapped = wrap_previous(&secret(2), Scope::Main, 2, epoch, &secret(epoch)).unwrap();
         let rotation =
@@ -528,7 +535,7 @@ fn rollback_fork_and_gap_are_noticed() {
 #[test]
 fn corrupted_links_are_refused() {
     let (chain, now) = three(true);
-    let to = [device(1), Party::Recovery];
+    let to = [device(1), device(2), Party::Recovery];
     let bytes = link(&chain, now, revoke(3, RevokeReason::User, NO_LOG, main_to(1, &to)), &[device(1)]);
     assert!(chain.clone().apply(&bytes, now).is_ok());
     for index in 0..bytes.len() {
@@ -541,4 +548,122 @@ fn corrupted_links_are_refused() {
     }
     let long = [&bytes[..], &[0]].concat();
     assert_eq!(chain.clone().apply(&long, now), Err(Error::Malformed));
+}
+
+/// Whoever has a device removed says since when it was not trusted, now or later, but never a later moment than before.
+#[test]
+fn a_removal_names_a_moment() {
+    let (mut chain, now) = three(false);
+    let end = LogHead { seq: 5, hash: [5; 32] };
+    let to = [device(1), device(2)];
+    let since = |moment, log, rotations| Body::Revoke {
+        target: id(3),
+        reason: RevokeReason::SessionEnded,
+        since: Some(moment),
+        log,
+        rotations,
+    };
+    let first = |moment| since(moment, end, main_to(1, &to));
+    assert_eq!(step(&mut chain, now, first(now + 1), &[device(1)]), Err(Error::State));
+    let mut young = genesis(false);
+    add(&mut young, START, 2, device(1)).unwrap();
+    add(&mut young, START, 3, device(1)).unwrap();
+    // Without a moment the end of a session is enough.
+    assert_eq!(step(&mut young, START + HOUR, first(START), &[device(2)]), Err(Error::TooYoung));
+    step(&mut chain, now, first(now - 10), &[device(1)]).unwrap();
+    let known = |chain: &Chain| chain.device(&id(3)).unwrap().left.clone().unwrap();
+    assert_eq!((known(&chain).since, known(&chain).log), (Some(now - 10), end));
+    for moment in [now - 10, now - 9] {
+        assert_eq!(step(&mut chain, now, since(moment, end, vec![]), &[device(2)]), Err(Error::State));
+    }
+    let later = LogHead { seq: 6, hash: [6; 32] };
+    assert_eq!(step(&mut chain, now, since(now - 20, later, vec![]), &[device(2)]), Err(Error::State));
+    step(&mut chain, now, since(now - 20, end, vec![]), &[device(2)]).unwrap();
+    let lower = LogHead { seq: 4, hash: [4; 32] };
+    step(&mut chain, now, since(now - 5, lower, vec![]), &[device(2)]).unwrap();
+    assert_eq!((known(&chain).since, known(&chain).log), (Some(now - 20), lower));
+}
+
+fn not_trusted(n: u8, since: u64, rotations: Vec<Rotation>) -> Body {
+    Body::Revoke { target: id(n), reason: RevokeReason::User, since: Some(since), log: NO_LOG, rotations }
+}
+
+/// Four devices, the last one connected by the third, and then a recovery key brought by `by`.
+fn with_a_key_of(by: u8) -> (Chain, u64) {
+    let (mut chain, now) = three(false);
+    add(&mut chain, now, 4, device(3)).unwrap();
+    let now = now + 30 * HOUR;
+    let set = Body::SetRecovery { recovery: Some(recovery(RECOVERY)), ring: ring(Scope::Main, 0) };
+    step(&mut chain, now, set, &[device(by), Party::NewRecovery]).unwrap();
+    (chain, now)
+}
+
+/// Whoever has stolen a device could bring the first recovery key, and keep the space with it.
+#[test]
+fn a_recovery_key_falls_with_the_device_that_has_brought_it() {
+    let days = |days: u64| days * 24 * HOUR;
+    let left = [device(1), device(2), device(4)];
+    let sealed = || main_to(1, &[&left[..], &[Party::Recovery]].concat());
+    // Who brought it, since when device 3 is not trusted (hours before the key), how long after the key somebody says so.
+    let cases = [
+        (3, 1, HOUR, true),
+        (3, 100, HOUR, true),
+        (3, 1, days(29), true),
+        (3, 1, days(400), true),
+        (4, 31, HOUR, true), // connected by it since then
+        (4, 1, HOUR, false), // before
+        (2, 31, HOUR, false),
+        (1, 31, HOUR, false),
+    ];
+    for (by, hours, later, void) in cases {
+        for at_once in [true, false] {
+            let (mut chain, set) = with_a_key_of(by);
+            let (since, now) = ((set - START).saturating_sub(hours * HOUR) + START, set + later);
+            if !at_once {
+                step(&mut chain, now, revoke(3, RevokeReason::User, NO_LOG, sealed()), &[device(1)]).unwrap();
+                assert!(chain.recovery.is_some(), "an ordinary removal");
+            }
+            let rotations = if at_once { sealed() } else { vec![] };
+            step(&mut chain, now, not_trusted(3, since, rotations), &[device(1)]).unwrap();
+            assert_eq!(chain.recovery.is_none(), void, "{by} {hours} {later}");
+            assert_eq!(chain.epoch(Scope::Main), (!void).then_some(1));
+            if !void {
+                continue;
+            }
+            // It cannot take the space back, and nothing new is sealed to it.
+            let to = [device(5), Party::Recovery];
+            let rotations = Scope::ALL.map(|scope| rotation(scope, chain.next_epoch(scope), &to)).to_vec();
+            let logs = [1, 2, 4].map(|n| (id(n), NO_LOG)).to_vec();
+            let reset = Body::Reset { device: keys(5), logs, rotations };
+            assert_eq!(step(&mut chain, now, reset, &[Party::Recovery]), Err(Error::Unauthorized));
+            let with_key = Body::Rotate { rotations: main_to(2, &[&left[..], &[Party::Recovery]].concat()) };
+            assert_eq!(step(&mut chain, now, with_key, &[device(1)]), Err(Error::State));
+            step(&mut chain, now, Body::Rotate { rotations: main_to(2, &left) }, &[device(1)]).unwrap();
+            // There may be another one.
+            let set = Body::SetRecovery { recovery: Some(recovery(RECOVERY)), ring: ring(Scope::Main, 2) };
+            step(&mut chain, now, set, &[device(1), Party::NewRecovery]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn which_recovery_keys_stay() {
+    // The one that came with the space, whatever is said of the first device.
+    let (mut chain, now) = three(true);
+    let to = [device(2), device(3), Party::Recovery];
+    step(&mut chain, now, not_trusted(1, START, main_to(1, &to)), &[device(3)]).unwrap();
+    assert!(chain.recovery.is_some());
+    // Another in its place is no better than the one before.
+    for days in [28, 400] {
+        let (mut chain, set) = with_a_key_of(3);
+        let now = set + 27 * 24 * HOUR;
+        let body = Body::SetRecovery { recovery: Some(recovery(201)), ring: ring(Scope::Main, 0) };
+        let link = chain.next(now, body);
+        let link = link.sign(&[(Party::Recovery, &seed(RECOVERY)), (Party::NewRecovery, &seed(201))]);
+        assert_eq!(chain.apply(&link, now), Ok(Applied::New));
+        let to = [device(1), device(2), device(4), Party::Recovery];
+        let body = not_trusted(3, set, main_to(1, &to));
+        step(&mut chain, set + days * 24 * HOUR, body, &[device(1)]).unwrap();
+        assert!(chain.recovery.is_none(), "{days}");
+    }
 }

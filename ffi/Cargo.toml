@@ -14,3 +14,4 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 tghub-sync-core.workspace = true
+zeroize.workspace = true

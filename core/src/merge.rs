@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use crate::cbor::{Malformed, Reader, Writer};
-use crate::chain::{Chain, Id, Left, LogHead};
+use crate::chain::{Chain, Device, Id, Left, LogHead};
 use crate::codec::{Codec, structure, variants};
 use crate::crypto::sha256;
 use crate::envelope::{Log, MAX_RECORD};
@@ -452,11 +452,23 @@ impl State {
     ///
     /// `logs`: how far they have been read for this state, of all devices.
     pub fn must_rebuild(&self, chain: &Chain, logs: &[Log]) -> bool {
-        let void = |device: &crate::chain::Device| {
-            let last = device.left.as_ref().map(left_at);
-            last.zip(self.dates.get(&device.keys.id)).is_some_and(|(last, at)| *at > last)
-        };
-        logs.iter().any(|log| log.beyond(chain)) || chain.devices().iter().any(void)
+        logs.iter().any(|log| log.beyond(chain)) || chain.devices().iter().any(|device| self.has_void(device))
+    }
+
+    /// Whether something counts here that the device has dated after it left.
+    pub(crate) fn has_void(&self, device: &Device) -> bool {
+        let last = device.left.as_ref().map(left_at);
+        last.zip(self.dates.get(&device.keys.id)).is_some_and(|(last, at)| *at > last)
+    }
+
+    /// Takes all that has been merged as if it counted, when the state cannot be made anew.
+    pub(crate) fn accept(&mut self) {
+        for (device, last) in &self.left {
+            if let Some(at) = self.dates.get_mut(device).filter(|at| **at > *last) {
+                *at = *last;
+                self.touched.insert(Slot::Dated(*device));
+            }
+        }
     }
 
     /// The state has come from a snapshot of `writer`, and what is merged in it reaches as far as `reach`. So it is
@@ -597,7 +609,7 @@ impl State {
                 }
             }
             // Concerns only a device that starts from it.
-            Body::Snapshot(_) => {}
+            Body::Snapshot(_) | Body::Broken(_) => {}
         }
     }
 
@@ -845,6 +857,15 @@ impl State {
         core::mem::take(&mut self.touched)
     }
 
+    /// Merges a record like [`State::apply`] and says what it alone has changed. There may be far more from before.
+    pub(crate) fn apply_apart(&mut self, author: Id, body: Body, now: u64) -> (Outcome, BTreeSet<Slot>) {
+        let before = core::mem::take(&mut self.touched);
+        let outcome = self.apply(author, body, now);
+        let new = core::mem::replace(&mut self.touched, before);
+        self.touched.extend(new.iter().cloned());
+        (outcome, new)
+    }
+
     /// Counts these as changed (again).
     pub(crate) fn touch(&mut self, slots: BTreeSet<Slot>) {
         self.touched.extend(slots);
@@ -944,6 +965,61 @@ impl State {
             .chain(self.reports.keys().copied().map(Slot::Report))
     }
 
+    /// All slots there are.
+    pub(crate) fn all_slots(&self) -> impl Iterator<Item = Slot> {
+        let cleared = self.cleared.iter().copied().map(Slot::Cleared);
+        let waiting = self.waiting.keys().map(|(at, hash)| Slot::Waiting(Awaited { at: *at, hash: *hash }));
+        let others = self.dates.keys().copied().map(Slot::Dated);
+        let others = others.chain(self.unknown.keys().copied().map(Slot::Unknown));
+        self.slots().chain(cleared).chain(waiting).chain(others)
+    }
+
+    /// What clients have been shown of this state and `new` neither has nor has erased; for copies and versions, and for
+    /// files that have gone with them, also when they were saved.
+    pub(crate) fn lost(&self, new: &State) -> impl Iterator<Item = (Slot, Option<u32>)> {
+        self.slots().filter_map(|slot| {
+            let (lost, target) = match &slot {
+                Slot::Item(key) => (new.lacks(&slot) && self.item(key).is_some(), Some(Target::Copy(*key))),
+                Slot::Version(key) => (new.lacks(&slot), Some(Target::Version(*key))),
+                Slot::Files(target) => {
+                    let lost = self.file_of(target).is_some() && new.lacks(&slot);
+                    (lost, new.captured(target).is_none().then(|| target.clone()))
+                }
+                Slot::Seen(SeenIn { peer, root }) => (new.seen(*peer, *root).is_none(), None),
+                Slot::Setting(key) => (self.setting(key).is_some() && new.setting(key).is_none(), None),
+                _ => return None,
+            };
+            lost.then(|| (slot, target.and_then(|target| self.captured(&target))))
+        })
+    }
+
+    /// Whether a copy, a version or a file is neither here nor erased.
+    pub(crate) fn lacks(&self, slot: &Slot) -> bool {
+        match slot {
+            Slot::Item(key) => !self.items.contains_key(key) && !self.dead.contains(key),
+            Slot::Version(key) => {
+                let erased = self.dead.contains(&key.message) || self.dead_versions.contains(key);
+                !self.versions.contains_key(key) && !erased
+            }
+            Slot::Files(target) => {
+                let message = target.message();
+                let version = matches!(target, Target::Version(key) if self.dead_versions.contains(key));
+                let erased = version || self.dead.contains(message) || self.dead_media.contains(message);
+                self.file_of(target).is_none() && !erased
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether it holds records this version does not know: nobody can say what they speak of.
+    pub(crate) fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+    }
+
+    pub(crate) fn not_understood(&self) -> Vec<Id> {
+        self.unknown.values().map(|claim| claim.author).collect()
+    }
+
     /// Whether a record would change nothing any more, because what it speaks of has been erased meanwhile.
     pub(crate) fn is_moot(&self, body: &Body) -> bool {
         match body {
@@ -961,6 +1037,34 @@ impl State {
             }
             _ => false,
         }
+    }
+
+    /// Whether what this record brings was erased only because of its age. Other devices may meet the same message with
+    /// a later date and would keep it, so they have to be told.
+    pub(crate) fn is_erased_by_age(&self, body: &Body) -> bool {
+        let reached = |map: &BTreeMap<Peer, u32>, peer, at: u32| map.get(peer).is_some_and(|until| at <= *until);
+        match body {
+            Body::Copy(copy) => reached(&self.erased_until, &copy.key.peer, copy.captured),
+            Body::Version(version) => {
+                reached(&self.versions_erased_until, &version.message.peer, version.captured)
+            }
+            _ => false,
+        }
+    }
+
+    /// Where to look for what has become of a copy or a version.
+    pub(crate) fn slot_of(&self, body: &Body) -> Option<Slot> {
+        let (message, version) = match body {
+            Body::Copy(copy) => (copy.key, None),
+            Body::Version(version) => (version.message, Some(version.key())),
+            _ => return None,
+        };
+        Some(match version {
+            _ if self.dead.contains(&message) => Slot::Dead(message),
+            None => Slot::Item(message),
+            Some(key) if self.dead_versions.contains(&key) => Slot::DeadVersion(key),
+            Some(key) => Slot::Version(key),
+        })
     }
 
     /// Joins the state of a snapshot into what this device already has. `now` as in [`State::apply`].
@@ -1017,6 +1121,51 @@ impl State {
     pub(crate) fn stored_files(&self) -> impl Iterator<Item = &File> {
         let files = self.files.keys().filter_map(|target| self.file_of(target));
         files.filter(|(_, stored)| *stored).map(|(file, _)| file)
+    }
+
+    /// The files on the server that merging this record may take from what [`State::stored_blobs`] names.
+    pub(crate) fn blobs_at_risk(&self, body: &Body) -> Vec<Id> {
+        let of = |target: &Target| self.files.get(target).into_iter().flat_map(BTreeMap::keys).copied();
+        let within = |first: MsgKey, last: MsgKey| {
+            let copies = Target::Copy(first)..=Target::Copy(last);
+            let (first, last) = (*Self::versions_of(first).start(), *Self::versions_of(last).end());
+            let versions = Target::Version(first)..=Target::Version(last);
+            let found = self.files.range(copies).chain(self.files.range(versions));
+            found.flat_map(|(_, uploads)| uploads.keys()).copied().collect::<Vec<_>>()
+        };
+        let all = |peer| within(*Self::messages_of(peer).start(), *Self::messages_of(peer).end());
+        match body {
+            Body::EraseMessages(EraseMessages { peer, until: Some(_), .. })
+            | Body::EraseMedia(EraseMedia { peer, until: Some(_), .. })
+            | Body::EraseVersions(EraseVersions { peer, until: Some(_), .. }) => all(*peer),
+            Body::EraseMessages(EraseMessages { peer, ids, .. })
+            | Body::EraseMedia(EraseMedia { peer, ids, .. }) => {
+                ids.iter().map(|id| MsgKey::new(*peer, *id)).flat_map(|key| within(key, key)).collect()
+            }
+            Body::EraseVersions(erase) => {
+                erase.keys.iter().flat_map(|key| of(&Target::Version(*key)).collect::<Vec<_>>()).collect()
+            }
+            Body::Evict(evict) => evict.blobs.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The same for all that [`State::advance`] is going to merge.
+    pub(crate) fn blobs_due(&self, now: u64) -> Vec<Id> {
+        let due = self.waiting.iter().take_while(|((at, _), _)| *at <= now);
+        due.flat_map(|(_, held)| self.blobs_at_risk(&held.record)).collect()
+    }
+
+    /// Whether what this slot is about is erased, by itself or with its message.
+    pub(crate) fn has_erased(&self, slot: &Slot) -> bool {
+        match slot {
+            Slot::Dead(key) => self.dead.contains(key),
+            Slot::DeadMedia(key) => self.dead_media.contains(key) || self.dead.contains(key),
+            Slot::DeadVersion(key) | Slot::Version(key) => {
+                self.dead_versions.contains(key) || self.dead.contains(&key.message)
+            }
+            _ => false,
+        }
     }
 
     fn captured(&self, target: &Target) -> Option<u32> {
@@ -1109,6 +1258,34 @@ impl State {
     /// The common value of a setting; `None` if nobody has set it.
     pub fn setting(&self, key: &SettingKey) -> Option<&Value> {
         self.settings.get(key)?.value(key)
+    }
+
+    /// When a setting was changed last.
+    pub(crate) fn changed(&self, key: &SettingKey) -> Option<Stamp> {
+        self.settings.get(key)?.values.values().map(|(stamp, _)| *stamp).max()
+    }
+
+    /// The last change of a setting by each device.
+    pub(crate) fn changes_of(&self, key: &SettingKey) -> impl Iterator<Item = (&Id, &(Stamp, Value))> {
+        self.settings.get(key).into_iter().flat_map(|register| &register.values)
+    }
+
+    /// Takes back a change by `device` that nobody else has seen: its clock was wrong. `now` in seconds.
+    pub(crate) fn forget_change(&mut self, device: Id, change: &Change, now: u64) {
+        if let Some(register) = self.settings.get_mut(&change.key) {
+            if register.values.get(&device).is_some_and(|(stamp, _)| *stamp == change.stamp) {
+                register.values.remove(&device);
+                self.touched.insert(Slot::Setting(change.key.clone()));
+            }
+        }
+        if let Some(at) = self.dates.get_mut(&device).filter(|at| **at > now) {
+            *at = now;
+            self.touched.insert(Slot::Dated(device));
+        }
+        let registers = self.settings.values();
+        let stamps = registers
+            .flat_map(|register| register.values.values().map(|(stamp, _)| stamp).chain(register.seen.values()));
+        self.clock = stamps.max().copied().unwrap_or_default();
     }
 
     /// A change of a setting made on `device` now (milliseconds). Apply it here like any other record.

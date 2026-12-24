@@ -495,6 +495,12 @@ structure! {
 }
 
 structure! {
+    /// What the server has of these files cannot be opened: whoever has one is to upload it again. They still count as
+    /// stored. Nobody else may have them, and a removal can bring back what was there before.
+    Broken { blobs: Vec<[u8; 16]>, }
+}
+
+structure! {
     /// How far a device has read a log.
     #[derive(Copy)]
     Reached { device: [u8; 16], seq: u64, hash: [u8; 32], }
@@ -545,6 +551,7 @@ variants! {
         File(File) = 9,
         Evict(Evict) = 10,
         Report(Report) = 11,
+        Broken(Broken) = 12,
     }
 }
 
@@ -560,7 +567,9 @@ impl Body {
             Self::Seen(seen) => &seen.peer,
             Self::Change(Change { key: SettingKey::Exception(exception), .. }) => &exception.peer,
             Self::File(file) => &file.target.message().peer,
-            Self::Change(_) | Self::Snapshot(_) | Self::Evict(_) | Self::Report(_) => return None,
+            Self::Change(_) | Self::Snapshot(_) | Self::Evict(_) | Self::Broken(_) | Self::Report(_) => {
+                return None;
+            }
         })
     }
 
@@ -585,7 +594,7 @@ impl Body {
             Self::File(file) => (file.target.since(), 0),
             Self::Report(report) => (0, report.at),
             Self::Change(change) => return (change.stamp.ms / 1000, 0),
-            Self::Snapshot(_) | Self::Evict(_) => (0, 0),
+            Self::Snapshot(_) | Self::Evict(_) | Self::Broken(_) => (0, 0),
         };
         (exact.into(), loose.into())
     }
@@ -729,7 +738,9 @@ impl Body {
                         && report.reached.iter().all(|reached| reached.seq > 0)
                         && report.held.is_sorted_by(|a, b| a.kind < b.kind)
                 }
-                Self::Evict(evict) => !evict.blobs.is_empty() && evict.blobs.is_sorted_by(|a, b| a < b),
+                Self::Evict(Evict { blobs }) | Self::Broken(Broken { blobs }) => {
+                    !blobs.is_empty() && blobs.is_sorted_by(|a, b| a < b)
+                }
                 Self::Change(change) => {
                     // Whoever has seen a change dates its own later. So nobody can claim to have seen the future and
                     // cancel changes that are still to come.

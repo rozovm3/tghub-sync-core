@@ -15,10 +15,14 @@ server addresses, keys or tokens.
 
 ## Status
 
-The C ABI (stage 0.5, integration check) has the version and a known-answer self-test of HKDF-SHA-256,
-XChaCha20-Poly1305 and Ed25519. In the Rust library, not yet exposed to the clients: key derivation, the signed
-chain of devices, the encrypted per-device logs, pairing by a 9-digit code (SPAKE2), the records and their merging. The protocol has had no
-independent review yet and may change; neither has the `spake2` crate, by its own account.
+The engine is written and exposed through the C ABI; [docs/engine.md](docs/engine.md) says how a client drives it. It
+covers the signed chain of devices, the encrypted logs and their merging, snapshots, pairing by a 9-digit code
+(SPAKE2), media files, and the checks on the server. It has been tested against an in-memory server and
+the real one. The clients are being connected to it; it has not been used on real devices yet. The recovery key and the
+scope `Sensitive` on paired devices are missing. Its other limits are at the end of the same guide.
+
+The protocol and the engine have been reviewed within the project only, not by anybody independent, and the protocol may
+still change. The `spake2` crate has had no independent review either, by its own account.
 
 ## Building and checking
 

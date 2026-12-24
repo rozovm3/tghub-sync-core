@@ -75,7 +75,7 @@ impl Header {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
     pub header: Header,
-    nonce: [u8; 24],
+    pub(crate) nonce: [u8; 24],
     sealed: Vec<u8>,
     signature: [u8; 64],
 }

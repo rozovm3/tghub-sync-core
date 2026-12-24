@@ -28,6 +28,11 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 
+# The tests of the engine play thousands of small stories.
+[profile.test]
+opt-level = 1
+debug = "line-tables-only"
+
 # Tests spend their time in signatures: optimize the dependencies even there.
 [profile.dev.package."*"]
 opt-level = 3

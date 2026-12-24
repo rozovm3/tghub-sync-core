@@ -640,7 +640,7 @@ fn hostile(dice: &mut Dice, author: u8) -> Body {
                 change.seen =
                     seen.map(|n| SeenChange { device: id(n), stamp: Stamp { ms, counter: 0 } }).collect();
             }
-            Body::Seen(_) | Body::Snapshot(_) | Body::File(_) | Body::Evict(_) => {}
+            Body::Seen(_) | Body::Snapshot(_) | Body::File(_) | Body::Evict(_) | Body::Broken(_) => {}
         }
     }
     if dates {
@@ -657,7 +657,7 @@ fn hostile(dice: &mut Dice, author: u8) -> Body {
             Body::Seen(seen) => seen.last = MsgId { date: since, id: u32::MAX },
             Body::File(File { target: Target::Copy(key), .. }) => key.date = since,
             Body::File(File { target: Target::Version(key), .. }) => key.message.date = since,
-            Body::Change(_) | Body::Report(_) | Body::Snapshot(_) | Body::Evict(_) => {}
+            Body::Change(_) | Body::Report(_) | Body::Snapshot(_) | Body::Evict(_) | Body::Broken(_) => {}
         }
     }
     body

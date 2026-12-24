@@ -226,7 +226,8 @@ variants! {
         ConfirmRead(Vec<Position>) = 22,
         /// Registers an uploaded snapshot, after its announcement is in the log. Answer: [`Answer::Done`].
         PutSnapshot(PutSnapshot) = 23,
-        /// Newest first, at most two of each scope. Answer: [`Answer::Snapshots`].
+        /// Newest first, at most three of each scope, and none as long as all records are there.
+        /// Answer: [`Answer::Snapshots`].
         Snapshots(()) = 24,
 
         /// Begins or resumes an upload. Answer: [`Answer::Upload`].
