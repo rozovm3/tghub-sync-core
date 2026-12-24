@@ -224,6 +224,15 @@ impl Log {
         }
     }
 
+    /// Whether it has been read past the end the chain gives it now, or into another branch: the state made from it holds
+    /// what no longer counts, see [`crate::merge::State::must_rebuild`]. Read on from an earlier point then.
+    pub fn beyond(&self, chain: &Chain) -> bool {
+        let left = chain.devices().iter().find(|device| device.keys.id == self.device);
+        let end = left.and_then(|device| device.left.as_ref()).map(|left| left.log);
+        let other = |end: LogHead| self.head.seq == end.seq && self.head.hash != end.hash;
+        self.head.seq > 0 && end.is_some_and(|end| self.head.seq > end.seq || other(end))
+    }
+
     /// Verifies the next envelope against the chain and the log, and moves past it. On an error nothing changes.
     /// The order matters: the signature first, and only then anything the header claims has consequences.
     pub fn accept(&mut self, chain: &Chain, envelope: &Envelope) -> Result<Accepted, Error> {

@@ -2,11 +2,12 @@
 //! translates to and from what it stores itself.
 //!
 //! Times are in seconds, by Telegram's clock. Text offsets are in UTF-16 units, as everywhere in Telegram. A value has
-//! exactly one encoding; an unknown kind, key or value makes the whole record malformed.
+//! exactly one encoding; an unknown kind, key or value makes the whole record [`Error::Unknown`].
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::blob::MAX_SIZE;
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::codec::{Codec, code, structure, variants};
 use crate::crypto::{hkdf_sha256, sha256};
@@ -22,6 +23,24 @@ pub const MAX_REMOVAL: usize = 3 * 1024;
 const MAX_PREVIEW: usize = 2048;
 /// Telegram's service chat, where login codes arrive: never saved, never synchronised.
 const SERVICE_CHAT: u64 = 777_000;
+/// How far ahead of Telegram's time a message may be dated, and whatever erases or hides one. Later ones wait.
+pub(crate) const NEAR: u64 = 5 * 60;
+/// The same for times that erase and hide nothing.
+pub(crate) const AHEAD: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Not a record, or one that no version accepts. Every device passes over it.
+    Malformed,
+    /// Well-formed, but not of a kind this version knows. Keep it: [`crate::merge::State::keep`].
+    Unknown,
+}
+
+impl From<Malformed> for Error {
+    fn from(_: Malformed) -> Self {
+        Self::Malformed
+    }
+}
 
 code! {
     /// Secret chats have no kind here: their ids mean nothing on another device.
@@ -35,9 +54,26 @@ structure! {
 }
 
 structure! {
-    /// A message by its server id.
+    /// A message of a chat by the date Telegram gave it, not that of an edit, and its server id. Ordered as in the chat.
     #[derive(Copy)]
-    MsgKey { peer: Peer, id: u32, }
+    MsgId { date: u32, id: u32, }
+}
+
+structure! {
+    /// A message. Its date is part of its name, so a record can only speak of messages that were there by a given
+    /// moment: see [`crate::merge::State::follow`].
+    #[derive(Copy)]
+    MsgKey { peer: Peer, date: u32, id: u32, }
+}
+
+impl MsgKey {
+    pub fn new(peer: Peer, MsgId { date, id }: MsgId) -> Self {
+        Self { peer, date, id }
+    }
+
+    pub fn within(&self) -> MsgId {
+        MsgId { date: self.date, id: self.id }
+    }
 }
 
 structure! {
@@ -45,6 +81,13 @@ structure! {
     /// is left out, because clients do not keep all of it alike.
     #[derive(Copy)]
     VersionKey { message: MsgKey, date: u32, text: [u8; 16], }
+}
+
+impl VersionKey {
+    /// Before this moment there was no such version.
+    pub(crate) fn since(&self) -> u32 {
+        self.date.max(self.message.date)
+    }
 }
 
 code! {
@@ -160,7 +203,6 @@ structure! {
     /// The message as it was. Of two snapshots of one message the fuller is kept, whole.
     Content {
         from: Option<Peer>,
-        date: u32,
         edited: Option<u32>,
         topic: Option<u32>,
         group: Option<u64>,
@@ -199,7 +241,7 @@ impl Content {
         self.write(&mut w);
         let bytes = w.finish();
         let filled = present.into_iter().filter(|present| *present).count();
-        (self.edited.unwrap_or(self.date), filled, bytes.len(), bytes)
+        (self.edited.unwrap_or(0), filled, bytes.len(), bytes)
     }
 }
 
@@ -256,8 +298,8 @@ impl Version {
 
 structure! {
     /// Copies erased everywhere, with the versions of the same messages. `ids` lists everything the erasing device
-    /// has; `until` adds what others had saved by then and not sent yet.
-    EraseMessages { peer: Peer, ids: Vec<u32>, until: Option<u32>, }
+    /// has; `until` adds what others had saved by then and not sent yet, of messages that were there by then.
+    EraseMessages { peer: Peer, ids: Vec<MsgId>, until: Option<u32>, }
 }
 
 structure! {
@@ -266,19 +308,29 @@ structure! {
 
 structure! {
     /// Media erased everywhere; the messages stay. `until` applies to the listed kinds.
-    EraseMedia { peer: Peer, ids: Vec<u32>, kinds: Vec<MediaKind>, until: Option<u32>, }
+    EraseMedia { peer: Peer, ids: Vec<MsgId>, kinds: Vec<MediaKind>, until: Option<u32>, }
 }
 
 structure! {
     /// I cleared or left the chat: other devices must not take the messages that vanished for deleted ones. What was
     /// saved before stays.
-    OwnClear { peer: Peer, max_id: u32, at: u32, }
+    OwnClear {
+        peer: Peer,
+        /// The last message cleared: neither a later date nor a greater id is meant. If its date is not known, `at`.
+        last: MsgId,
+        at: u32,
+    }
 }
 
 structure! {
     /// "Seen up to here" of a chat, or of a topic or the comments under a post by the root message. It only affects
     /// what is shown: receiving it must never send anything to Telegram.
-    Seen { peer: Peer, root: Option<u32>, id: u32, }
+    Seen {
+        peer: Peer,
+        root: Option<u32>,
+        /// This message and those not later than it, by date and then by id.
+        last: MsgId,
+    }
 }
 
 code! {
@@ -413,6 +465,13 @@ impl Target {
             Self::Version(key) => &key.message,
         }
     }
+
+    pub(crate) fn since(&self) -> u32 {
+        match self {
+            Self::Copy(key) => key.date,
+            Self::Version(key) => key.since(),
+        }
+    }
 }
 
 structure! {
@@ -422,7 +481,7 @@ structure! {
         target: Target,
         /// Several messages with the same file may name the same one.
         blob: [u8; 16],
-        /// In bytes. The encrypted file may have more behind it, to be cut off.
+        /// In bytes, [`MAX_SIZE`] at most. The encrypted file may have more behind it, to be cut off.
         size: u64,
         /// SHA-256 of the file: finds one that is there already, and proves that what was fetched is it.
         content: [u8; 32],
@@ -505,10 +564,144 @@ impl Body {
         })
     }
 
-    /// What the types alone do not say.
+    /// The latest moments the record names, in seconds; 0 if none. First those that Telegram gave or that erase, hide
+    /// or replace something: they must be exact. Then the times of a device's clock that do nothing of the kind.
+    fn moments(&self) -> (u64, u64) {
+        let last = |ids: &[MsgId], until: &Option<u32>| {
+            ids.iter().map(|message| message.date).chain(*until).max().unwrap_or(0)
+        };
+        let (exact, loose) = match self {
+            Self::Copy(Copy { key, captured, content, .. }) => {
+                (key.date.max(content.edited.unwrap_or(0)), *captured)
+            }
+            Self::Version(version) => (version.date.max(version.message.date), version.captured),
+            Self::EraseMessages(EraseMessages { ids, until, .. })
+            | Self::EraseMedia(EraseMedia { ids, until, .. }) => (last(ids, until), 0),
+            Self::EraseVersions(EraseVersions { keys, until, .. }) => {
+                (keys.iter().map(VersionKey::since).chain(*until).max().unwrap_or(0), 0)
+            }
+            Self::OwnClear(clear) => (clear.at.max(clear.last.date), 0),
+            Self::Seen(seen) => (seen.last.date, 0),
+            Self::File(file) => (file.target.since(), 0),
+            Self::Report(report) => (0, report.at),
+            Self::Change(change) => return (change.stamp.ms / 1000, 0),
+            Self::Snapshot(_) | Self::Evict(_) => (0, 0),
+        };
+        (exact.into(), loose.into())
+    }
+
+    /// The latest of all moments the record names.
+    pub(crate) fn latest(&self) -> u64 {
+        let (exact, loose) = self.moments();
+        exact.max(loose)
+    }
+
+    /// The earliest moment at which its author can have left with all of this counting.
+    pub(crate) fn reach(&self) -> u64 {
+        let (exact, loose) = self.moments();
+        exact.max(loose.saturating_sub(AHEAD))
+    }
+
+    /// What of the record counts if its author left at `last`. Of messages dated later nothing does. Its own times that
+    /// erase, hide or replace something hold up to then.
+    pub(crate) fn until_left(mut self, last: u64) -> Option<Self> {
+        let end = u32::try_from(last).unwrap_or(u32::MAX);
+        let cut = |until: &mut Option<u32>| *until = until.map(|until| until.min(end));
+        match &mut self {
+            Self::EraseMessages(EraseMessages { ids, until, .. })
+            | Self::EraseMedia(EraseMedia { ids, until, .. }) => {
+                ids.retain(|message| message.date <= end);
+                cut(until);
+            }
+            Self::EraseVersions(EraseVersions { keys, until, .. }) => {
+                keys.retain(|key| key.since() <= end);
+                cut(until);
+            }
+            Self::OwnClear(clear) => {
+                clear.at = clear.at.min(end);
+                clear.last.date = clear.last.date.min(end);
+            }
+            Self::Change(change) => {
+                // Still later than every change it has seen.
+                let stamp = |counter| Stamp { ms: last.saturating_mul(1000).saturating_add(999), counter };
+                change.stamp = change.stamp.min(stamp(u32::MAX));
+                for seen in &mut change.seen {
+                    seen.stamp = seen.stamp.min(stamp(u32::MAX - 1));
+                }
+            }
+            _ => {}
+        }
+        (!self.is_empty() && self.reach() <= last).then_some(self)
+    }
+
+    /// Whether it is an erasure that names nothing.
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::EraseMessages(EraseMessages { ids, until, .. })
+            | Self::EraseMedia(EraseMedia { ids, until, .. }) => ids.is_empty() && until.is_none(),
+            Self::EraseVersions(EraseVersions { keys, until, .. }) => keys.is_empty() && until.is_none(),
+            _ => false,
+        }
+    }
+
+    /// What of the record can be merged at `now`, and what waits because it cannot exist yet.
+    pub(crate) fn split(self, now: u64) -> (Option<Self>, Option<Self>) {
+        fn halves<T>(
+            items: Vec<T>,
+            until: Option<u32>,
+            now: u64,
+            date: fn(&T) -> u32,
+        ) -> [(Vec<T>, Option<u32>); 2] {
+            let due = |date: u32| u64::from(date) <= now.saturating_add(NEAR);
+            let (present, later) = items.into_iter().partition(|item| due(date(item)));
+            [(present, until.filter(|until| due(*until))), (later, until.filter(|until| !due(*until)))]
+        }
+        if self.reach() <= now {
+            return (Some(self), None);
+        }
+        let [present, later] = match self {
+            Self::EraseMessages(EraseMessages { peer, ids, until }) => {
+                halves(ids, until, now, |message| message.date)
+                    .map(|(ids, until)| Self::EraseMessages(EraseMessages { peer, ids, until }))
+            }
+            Self::EraseMedia(EraseMedia { peer, ids, kinds, until }) => {
+                halves(ids, until, now, |message| message.date)
+                    .map(|(ids, until)| Self::EraseMedia(EraseMedia { peer, ids, kinds: kinds.clone(), until }))
+            }
+            Self::EraseVersions(EraseVersions { peer, keys, until }) => {
+                halves(keys, until, now, VersionKey::since)
+                    .map(|(keys, until)| Self::EraseVersions(EraseVersions { peer, keys, until }))
+            }
+            whole if whole.due() <= now => return (Some(whole), None),
+            whole => return (None, Some(whole)),
+        };
+        let some = |half: Self| (!half.is_empty()).then_some(half);
+        (some(present), some(later))
+    }
+
+    /// When the first part of it can be merged.
+    pub(crate) fn due(&self) -> u64 {
+        let first = match self {
+            Self::EraseMessages(EraseMessages { ids, until, .. })
+            | Self::EraseMedia(EraseMedia { ids, until, .. }) => {
+                ids.iter().map(|message| message.date).chain(*until).min()
+            }
+            Self::EraseVersions(EraseVersions { keys, until, .. }) => {
+                keys.iter().map(VersionKey::since).chain(*until).min()
+            }
+            _ => {
+                let (exact, loose) = self.moments();
+                return exact.saturating_sub(NEAR).max(loose.saturating_sub(AHEAD));
+            }
+        };
+        u64::from(first.unwrap_or(0)).saturating_sub(NEAR)
+    }
+
+    /// What the types alone do not say. A record this refuses is malformed for every version to come: what is allowed
+    /// later needs a new kind, key or value.
     pub(crate) fn valid(&self) -> bool {
         let media = |media: &Option<Media>| media.as_ref().is_none_or(Media::valid);
-        let sorted = |ids: &[u32]| ids.is_sorted_by(|a, b| a < b) && ids.first() != Some(&0);
+        let sorted = |ids: &[MsgId]| ids.is_sorted_by(|a, b| a < b) && ids.iter().all(|message| message.id > 0);
         let served = self.peer().is_some_and(|peer| peer.kind == PeerKind::User && peer.id == SERVICE_CHAT);
         !served
             && match self {
@@ -527,10 +720,10 @@ impl Body {
                         && erase.keys.iter().all(|key| key.message.peer == erase.peer && key.message.id > 0)
                 }
                 Self::EraseMedia(erase) => sorted(&erase.ids) && erase.kinds.is_sorted_by(|a, b| a < b),
-                Self::OwnClear(clear) => clear.max_id > 0,
-                Self::Seen(seen) => seen.id > 0 && seen.root != Some(0),
+                Self::OwnClear(clear) => clear.last.id > 0,
+                Self::Seen(seen) => seen.last.id > 0 && seen.root != Some(0),
                 Self::Snapshot(_) => true,
-                Self::File(file) => file.target.message().id > 0 && file.size > 0,
+                Self::File(file) => file.target.message().id > 0 && (1..=MAX_SIZE).contains(&file.size),
                 Self::Report(report) => {
                     report.reached.is_sorted_by(|a, b| a.device < b.device)
                         && report.reached.iter().all(|reached| reached.seq > 0)
@@ -571,14 +764,23 @@ pub fn encode(user: u64, body: &Body) -> Vec<u8> {
     w.finish()
 }
 
-/// Reads what [`encode`] wrote. A record of another account than `user` is refused.
-pub fn decode(user: u64, bytes: &[u8]) -> Result<Body, Malformed> {
+/// Reads what [`encode`] wrote. A record of another account than `user` is malformed.
+pub fn decode(user: u64, bytes: &[u8]) -> Result<Body, Error> {
+    let mut whole = Reader::new(bytes);
+    whole.skip()?;
+    whole.finish()?;
     let mut r = Reader::new(bytes);
-    r.tuple(3)?;
-    if r.uint()? != VERSION || r.uint()? != user {
-        return Err(Malformed);
+    let items = r.array()?;
+    if r.uint()? != VERSION {
+        return Err(Error::Unknown);
     }
-    let body = Body::read(&mut r)?;
-    r.finish()?;
-    if body.valid() { Ok(body) } else { Err(Malformed) }
+    if r.uint()? != user {
+        return Err(Error::Malformed);
+    }
+    let known = (items == 3).then(|| Body::read(&mut r).ok()).flatten();
+    match known {
+        None => Err(Error::Unknown),
+        Some(body) if body.valid() => Ok(body),
+        Some(_) => Err(Error::Malformed),
+    }
 }

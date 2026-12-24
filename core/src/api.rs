@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use crate::cbor::{Malformed, Reader, Writer};
 use crate::chain::{Hash, Id};
-use crate::codec::{Codec, code, structure, variants};
+use crate::codec::{Codec, code, message, structure, variants};
 use crate::crypto::{
     self, ed25519_public, ed25519_sign, ed25519_verify, open_secret, seal_secret, sha256, x25519_public,
     xchacha_open, xchacha_seal,
@@ -56,26 +56,6 @@ fn domain(domain: &[u8], write: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::new();
     write(&mut w);
     [domain, &w.finish()].concat()
-}
-
-/// Encoding of whole messages.
-macro_rules! message {
-    ($($name:ident)+) => { $(
-        impl $name {
-            pub fn encode(&self) -> Vec<u8> {
-                let mut w = Writer::new();
-                self.write(&mut w);
-                w.finish()
-            }
-
-            pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-                let mut r = Reader::new(bytes);
-                let value = Self::read(&mut r)?;
-                r.finish()?;
-                Ok(value)
-            }
-        }
-    )+ };
 }
 
 message! { Message Reply Call Response Statement }

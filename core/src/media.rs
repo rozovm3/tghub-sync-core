@@ -1,8 +1,9 @@
 //! Media files on the server and their keys (specification, 6.4.3).
 //!
 //! Every file has its own random key. The server keeps that key beside the file, encrypted with a key of the scope's
-//! epoch, and hands it out only for a file being opened. So a device that is removed never had the keys of files it did
-//! not open, and encrypting those few bytes anew in the next epoch shuts it out of them for good.
+//! epoch, and hands it out only for a file being opened. So a device that is removed does not have the keys of files it
+//! did not open, and encrypting those few bytes anew in the next epoch shuts it out of them. That holds as long as the
+//! server does what it is asked to: one that kept the old encrypted keys and gives them to that device opens the files.
 
 use alloc::vec::Vec;
 use zeroize::Zeroizing;

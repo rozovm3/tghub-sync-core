@@ -78,31 +78,35 @@ pub fn commitment(secret: &[u8; 32], scope: Scope, epoch: u32) -> [u8; 32] {
 /// A secret of 32 bytes and its tag.
 pub const WRAPPED: usize = 48;
 
-/// The key that wraps the secret of the epoch before `epoch`. It encrypts that one value only, so the nonce is zero.
-fn previous_key(secret: &[u8; 32], scope: Scope, epoch: u32) -> Secret {
-    derive(secret, &format!("{PREFIX}{}/{epoch}/prev", scope.label()))
+/// The key that wraps the secret of `earlier` for whoever has the one of `epoch`. It encrypts that one value only, so the
+/// nonce is zero.
+fn previous_key(secret: &[u8; 32], scope: Scope, epoch: u32, earlier: u32) -> Secret {
+    derive(secret, &format!("{PREFIX}{}/{epoch}/prev/{earlier}", scope.label()))
 }
 
-/// The secret of the epoch before `epoch`, encrypted with the secret of `epoch`: whoever is given the newest secret
-/// reaches all earlier ones, however many there are.
+/// The secret of the epoch `earlier`, encrypted with the secret of `epoch`: whoever is given the newest secret reaches
+/// all earlier ones, however many there are.
 pub fn wrap_previous(
     secret: &[u8; 32],
     scope: Scope,
     epoch: u32,
+    earlier: u32,
     previous: &[u8; 32],
 ) -> Result<[u8; WRAPPED], Error> {
-    let wrapped = xchacha_seal(&previous_key(secret, scope, epoch), &[0; 24], &[], previous)?;
-    wrapped.try_into().map_err(|_| Error::Aead)
+    let key = previous_key(secret, scope, epoch, earlier);
+    xchacha_seal(&key, &[0; 24], &[], previous)?.try_into().map_err(|_| Error::Aead)
 }
 
-/// Opens what [`wrap_previous`] made. Check the result with [`crate::chain::Chain::is_secret`].
+/// Opens what [`wrap_previous`] made. Check the result with [`crate::chain::Chain::is_secret`] for the epoch `earlier`.
 pub fn open_previous(
     secret: &[u8; 32],
     scope: Scope,
     epoch: u32,
+    earlier: u32,
     wrapped: &[u8; WRAPPED],
 ) -> Result<Secret, Error> {
-    let opened = Zeroizing::new(xchacha_open(&previous_key(secret, scope, epoch), &[0; 24], &[], wrapped)?);
+    let key = previous_key(secret, scope, epoch, earlier);
+    let opened = Zeroizing::new(xchacha_open(&key, &[0; 24], &[], wrapped)?);
     Ok(Zeroizing::new(opened.as_slice().try_into().map_err(|_| Error::Aead)?))
 }
 
@@ -144,7 +148,8 @@ mod tests {
                 assert!(seen.insert(*snapshot_key(&secret, scope, epoch, &[0; 16])));
                 assert!(seen.insert(*snapshot_key(&secret, scope, epoch, &[1; 16])));
                 assert!(seen.insert(commitment(&secret, scope, epoch)));
-                assert!(seen.insert(*previous_key(&secret, scope, epoch)));
+                assert!(seen.insert(*previous_key(&secret, scope, epoch, 0)));
+                assert!(seen.insert(*previous_key(&secret, scope, epoch, 1)));
             }
         }
         let recovery = Recovery::derive(&secret);
@@ -158,14 +163,14 @@ mod tests {
         let secrets = [[1; 32], [2; 32], [3; 32]];
         let wrap = |epoch: u32| {
             let at = epoch as usize;
-            wrap_previous(&secrets[at], Scope::Main, epoch, &secrets[at - 1]).unwrap()
+            wrap_previous(&secrets[at], Scope::Main, epoch, epoch - 1, &secrets[at - 1]).unwrap()
         };
-        let second = open_previous(&secrets[2], Scope::Main, 2, &wrap(2)).unwrap();
-        assert_eq!(*open_previous(&second, Scope::Main, 1, &wrap(1)).unwrap(), secrets[0]);
+        let second = open_previous(&secrets[2], Scope::Main, 2, 1, &wrap(2)).unwrap();
+        assert_eq!(*open_previous(&second, Scope::Main, 1, 0, &wrap(1)).unwrap(), secrets[0]);
         // Not the other way round, nor in another scope or epoch.
-        assert!(open_previous(&secrets[0], Scope::Main, 1, &wrap(1)).is_err());
-        assert!(open_previous(&secrets[1], Scope::Sensitive, 1, &wrap(1)).is_err());
-        assert!(open_previous(&secrets[1], Scope::Main, 2, &wrap(1)).is_err());
+        assert!(open_previous(&secrets[0], Scope::Main, 1, 0, &wrap(1)).is_err());
+        assert!(open_previous(&secrets[1], Scope::Sensitive, 1, 0, &wrap(1)).is_err());
+        assert!(open_previous(&secrets[1], Scope::Main, 2, 0, &wrap(1)).is_err());
     }
 
     // Fixes the labels: computed independently with Python's hmac and hashlib.

@@ -8,8 +8,8 @@
 //! device that has been removed cannot add one, because the chain fixes where its log ends. Until the announcement has
 //! been met the contents are only a claim: see [`Pending`].
 //!
-//! Only a device that has read every record up to the heads it names may write one. A device that has met a record it
-//! does not understand must not: what it dropped would be lost to those who start from here.
+//! Only a device that has read every record up to the heads it names may write one. Records it does not understand go
+//! in as they are, see [`State::keep`].
 
 use alloc::vec::Vec;
 
@@ -20,8 +20,8 @@ use crate::codec::{Codec, structure};
 use crate::crypto;
 use crate::envelope::{Header, Log, pad, unpad};
 use crate::keys::{Scope, Secret, snapshot_key};
-use crate::merge::{Entry, State};
-use crate::record::Announcement;
+use crate::merge::{Entry, State, Terms};
+use crate::record::{AHEAD, Announcement};
 
 const VERSION: u64 = 1;
 /// The last part is padded to a multiple of this.
@@ -32,6 +32,8 @@ const OVERHEAD: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Malformed,
+    /// A later version has written something this one cannot read. After an update it can.
+    Unknown,
     /// A part does not decrypt: damaged, out of place, or written in another epoch or scope.
     Forged,
     /// Parts are missing.
@@ -42,7 +44,12 @@ pub enum Error {
     NotAnnounced,
     /// It knows devices or links this device does not: fetch the chain first.
     NeedChain,
-    /// It contradicts the chain or another snapshot. Synchronisation must stop.
+    /// Since it was written the chain has ended a log earlier than it goes, or a device whose records it holds, or its
+    /// author, has left before their date. That is nobody's fault: take another snapshot, or read the logs from the beginning.
+    Outdated,
+    /// The state itself holds such records: [`State::must_rebuild`].
+    Rebuild,
+    /// It contradicts another snapshot. Synchronisation must stop.
     Fork,
 }
 
@@ -125,18 +132,22 @@ impl<F: FnMut(Vec<u8>)> Packer<'_, F> {
     }
 }
 
-/// Writes the state of a scope without what the server is not to keep any longer; `now` is Telegram's time in seconds,
-/// `out` receives the encrypted parts in order. `logs` are the heads up to which `state`
-/// has everything, for all devices, also removed ones. Upload the file, then write the returned announcement to the
-/// same scope, and only then register the snapshot on the server.
+/// Writes the state of a scope without what the server is not to keep any longer: `terms` are [`State::terms`] of the
+/// scope `Main`, also for another one. `out` receives the encrypted parts in order. `logs` are the heads up to which
+/// `state` has everything, for all devices, also removed ones; the `chain` is the newest known. Upload the file, then
+/// write the returned announcement to the same scope, and only then register the snapshot on the server.
 pub fn write(
     place: &Place,
     secret: &[u8; 32],
+    chain: &Chain,
     logs: &[Log],
     state: &State,
-    now: u64,
+    terms: Terms,
     out: &mut impl FnMut(Vec<u8>),
 ) -> Result<Announcement, Error> {
+    if state.must_rebuild(chain, logs) {
+        return Err(Error::Rebuild);
+    }
     let mut covered: Vec<_> = logs
         .iter()
         .filter(|log| log.head.seq > 0)
@@ -158,7 +169,7 @@ pub fn write(
         bytes: Vec::new(),
     };
     packer.add(&covered)?;
-    for entry in state.entries(state.terms(now).0) {
+    for entry in state.entries(terms.copies) {
         packer.add(&entry)?;
     }
     packer.flush(true)?;
@@ -175,6 +186,7 @@ pub struct Opening {
     digest: Digest,
     logs: Option<Vec<Log>>,
     state: State,
+    reach: u64,
     complete: bool,
 }
 
@@ -190,6 +202,7 @@ impl Opening {
             digest: Digest::default(),
             logs: None,
             state: State::default(),
+            reach: 0,
             complete: false,
         }
     }
@@ -220,10 +233,14 @@ impl Opening {
             self.logs = Some(covered.into_iter().map(log).collect());
         }
         for _ in 0..entries {
-            let entry = Entry::read(&mut r)?;
-            if !entry.valid() {
+            let rest = r.clone();
+            let entry = Entry::read(&mut r).map_err(|_| unreadable(rest))?;
+            // Whatever has been merged had come to its time. Only what an author is named with may still wait.
+            let ahead = entry.latest() > self.now.saturating_add(AHEAD) && !matches!(entry, Entry::Authored(_));
+            if !entry.valid() || ahead {
                 return Err(Error::Malformed);
             }
+            self.reach = self.reach.max(entry.reach(self.now));
             self.state.join(entry, self.now);
         }
         r.finish()?;
@@ -233,8 +250,14 @@ impl Opening {
 
     pub fn finish(self) -> Result<Pending, Error> {
         let (true, Some(logs)) = (self.complete, self.logs) else { return Err(Error::Incomplete) };
-        Ok(Pending { place: self.place, digest: self.digest.finish(), logs, state: self.state })
+        let Self { place, digest, state, reach, now, .. } = self;
+        Ok(Pending { place, digest: digest.finish(), logs, state, reach, now })
     }
+}
+
+/// What is wrong with an entry that has not been read.
+fn unreadable(mut entry: Reader) -> Error {
+    if entry.skip().is_ok() { Error::Unknown } else { Error::Malformed }
 }
 
 /// A snapshot read to the end but not confirmed. Read the logs from [`start`], keeping aside what they carry, until the
@@ -246,6 +269,9 @@ pub struct Pending {
     digest: [u8; 32],
     logs: Vec<Log>,
     state: State,
+    /// Of all that is merged in it, see [`State::vouched_by`].
+    reach: u64,
+    now: u64,
 }
 
 impl Pending {
@@ -255,7 +281,7 @@ impl Pending {
     }
 
     /// Gives the state out once its author's log has announced it. `header` is of the envelope with the announcement,
-    /// which `author` has accepted.
+    /// which `author` has accepted. The state follows `chain` already ([`State::follow`]).
     pub fn confirm(
         self,
         chain: &Chain,
@@ -268,7 +294,9 @@ impl Pending {
             && header.account == self.place.account
             && header.scope == self.place.scope
             && header.device == author.device
-            && header.log_seq <= author.head.seq;
+            && header.log_seq <= author.head.seq
+            // It comes after everything the snapshot was made of.
+            && self.logs.iter().all(|log| log.device != author.device || header.log_seq > log.head.seq);
         let known = |id: &Id| chain.devices().iter().find(|device| device.keys.id == *id);
         let writer = known(&author.device).ok_or(Error::NeedChain)?;
         // The heads it was read from came from the snapshot itself. Only at the fixed end of a removed device's log is
@@ -277,24 +305,31 @@ impl Pending {
         if !announced || !certain {
             return Err(Error::NotAnnounced);
         }
-        for log in &self.logs {
-            let device = known(&log.device).ok_or(Error::NeedChain)?;
-            if log.chain_seq > chain.head().0 {
-                return Err(Error::NeedChain);
-            }
-            if let Some(left) = &device.left {
-                if log.head.seq > left.log.seq || (log.head.seq == left.log.seq && log.head != left.log) {
-                    return Err(Error::Fork);
-                }
-            }
+        if self.logs.iter().any(|log| known(&log.device).is_none() || log.chain_seq > chain.head().0) {
+            return Err(Error::NeedChain);
         }
-        Ok(self.state)
+        // In a snapshot most records have no author any more, so all count as those of whoever wrote it.
+        let mut state = self.state;
+        state.vouched_by(author.device, self.reach);
+        state.follow(chain, self.now);
+        // The writer may have had an older version.
+        state.reread(self.place.user, self.now);
+        if state.must_rebuild(chain, &self.logs) {
+            return Err(Error::Outdated);
+        }
+        Ok(state)
     }
 }
 
 /// From where to read the logs with the snapshots of all scopes this device reads: from the earliest of them, because a
 /// log carries the records of every scope, and never earlier than what the device has read itself. A device that is not
 /// in the result is read from the beginning.
+///
+/// A device that joins a scope later has read past records of it that it could not open. It must not go on from its own
+/// logs: with `own` empty and only the snapshots of that scope this gives logs of their own for it. Read them beside the
+/// others, open only the envelopes of that scope (in the epochs whose secrets the device has), and once every one of
+/// them has come to where the log of the same device stands, drop them. Until then the state of that scope is not
+/// complete: no snapshot of it, and nothing is deleted from the server as unneeded.
 pub fn start(own: &[Log], snapshots: &[&[Log]]) -> Result<Vec<Log>, Error> {
     let find = |logs: &[Log], id: &Id| logs.iter().find(|log| log.device == *id).cloned();
     let agree = |a: &Log, b: &Log| a.head.seq != b.head.seq || a.head.hash == b.head.hash;

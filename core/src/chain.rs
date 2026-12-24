@@ -55,7 +55,7 @@ impl From<Malformed> for Error {
 }
 
 /// The Telegram session a device runs in, as its own `getAuthorizations` entry describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Session {
     pub hash: u64,
     pub date_created: u64,
@@ -89,18 +89,30 @@ pub struct LogHead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Party {
     Device(Id),
+    /// The recovery key the space has before the link.
     Recovery,
+    /// The recovery key the link itself brings, which signs it too: whoever brings a key has it.
+    NewRecovery,
 }
 
-/// A new epoch of a scope: its secret sealed to every member that may read on, [`commitment`] to it, and the secret of
-/// the epoch before, wrapped with [`crate::keys::wrap_previous`].
+/// The secret of an earlier epoch, wrapped with [`crate::keys::wrap_previous`]: of the newest one whose secret the author
+/// has. That is not always the one before, because a member may have been left out of it. Whoever opens it checks it with
+/// [`Chain::is_secret`], since the chain cannot, and warns if it is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Previous {
+    pub epoch: u32,
+    pub wrapped: [u8; WRAPPED],
+}
+
+/// A new epoch of a scope: its secret sealed to every member that may read on, [`commitment`] to it, and the way to the
+/// earlier ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotation {
     pub scope: Scope,
     pub epoch: u32,
     pub commitment: [u8; 32],
     /// `None` in the first epoch and where `Sensitive` starts anew, because nobody has its earlier secrets.
-    pub previous: Option<[u8; WRAPPED]>,
+    pub previous: Option<Previous>,
     pub sealed: Vec<(Party, [u8; SEALED])>,
 }
 
@@ -132,14 +144,18 @@ pub enum Body {
         device: DeviceKeys,
     },
     /// `log` is where the target's log ends for everyone: what it writes later is refused, whatever chain head it
-    /// claims to have seen.
+    /// claims to have seen. Of a device that has left already this only lowers the end, without new epochs.
     Revoke {
         target: Id,
         reason: RevokeReason,
         log: LogHead,
         rotations: Vec<Rotation>,
     },
-    /// The recovery key takes the space back: every device leaves, a new one joins.
+    /// The recovery key takes the space back: every device leaves, a new one joins. The only way it connects a device,
+    /// so that nobody else is in the space afterwards, whatever chain it was shown.
+    ///
+    /// `logs`, by ascending id: the ends of all logs, of the connected devices and of those that have left before. An
+    /// end of the latter can only become lower, and one that is not here has no log from now on.
     Reset {
         device: DeviceKeys,
         logs: Vec<(Id, LogHead)>,
@@ -182,16 +198,26 @@ fn write_party(w: &mut Writer, party: &Party) {
     match party {
         Party::Device(id) => w.bytes(id),
         Party::Recovery => w.null(),
+        Party::NewRecovery => w.bytes(&[]),
     };
 }
 
 fn read_party(r: &mut Reader) -> Result<Party, Malformed> {
-    if r.null() { Ok(Party::Recovery) } else { Ok(Party::Device(r.fixed()?)) }
+    if r.null() {
+        return Ok(Party::Recovery);
+    }
+    match r.bytes()? {
+        [] => Ok(Party::NewRecovery),
+        id => Ok(Party::Device(id.try_into().map_err(|_| Malformed)?)),
+    }
 }
 
 pub(crate) fn write_device(w: &mut Writer, device: &DeviceKeys) {
-    let session = &device.session;
     w.array(4).bytes(&device.id).bytes(&device.sign).bytes(&device.seal);
+    write_session(w, &device.session);
+}
+
+pub(crate) fn write_session(w: &mut Writer, session: &Session) {
     w.array(5).uint(session.hash).uint(session.date_created).uint(session.api_id);
     w.text(&session.platform).text(&session.device_model);
 }
@@ -203,16 +229,18 @@ fn read_text(r: &mut Reader) -> Result<String, Malformed> {
 
 pub(crate) fn read_device(r: &mut Reader) -> Result<DeviceKeys, Malformed> {
     r.tuple(4)?;
-    let (id, sign, seal) = (r.fixed()?, r.fixed()?, r.fixed()?);
+    Ok(DeviceKeys { id: r.fixed()?, sign: r.fixed()?, seal: r.fixed()?, session: read_session(r)? })
+}
+
+pub(crate) fn read_session(r: &mut Reader) -> Result<Session, Malformed> {
     r.tuple(5)?;
-    let session = Session {
+    Ok(Session {
         hash: r.uint()?,
         date_created: r.uint()?,
         api_id: r.uint()?,
         platform: read_text(r)?,
         device_model: read_text(r)?,
-    };
-    Ok(DeviceKeys { id, sign, seal, session })
+    })
 }
 
 fn write_recovery(w: &mut Writer, recovery: &Option<RecoveryKeys>) {
@@ -265,7 +293,7 @@ fn write_rotations(w: &mut Writer, rotations: &[Rotation]) {
     for rotation in rotations {
         w.array(5).uint(rotation.scope.code()).uint(rotation.epoch.into()).bytes(&rotation.commitment);
         match &rotation.previous {
-            Some(wrapped) => w.bytes(wrapped),
+            Some(previous) => w.array(2).uint(previous.epoch.into()).bytes(&previous.wrapped),
             None => w.null(),
         };
         w.array(rotation.sealed.len());
@@ -281,7 +309,12 @@ fn read_rotations(r: &mut Reader) -> Result<Vec<Rotation>, Malformed> {
     read_list(r, |r| {
         r.tuple(5)?;
         let (scope, epoch, commitment) = (read_scope(r)?, read_epoch(r)?, r.fixed()?);
-        let previous = if r.null() { None } else { Some(r.fixed()?) };
+        let previous = if r.null() {
+            None
+        } else {
+            r.tuple(2)?;
+            Some(Previous { epoch: read_epoch(r)?, wrapped: r.fixed()? })
+        };
         let sealed = read_list(r, |r| {
             r.tuple(2)?;
             Ok((read_party(r)?, r.fixed()?))
@@ -422,6 +455,21 @@ impl Body {
 }
 
 impl Link {
+    /// Reads an encoded link and who claims to have signed it. Nothing is verified: only for a link that
+    /// [`Chain::apply`] has accepted, or to show who made a fork.
+    pub fn read(bytes: &[u8]) -> Result<(Self, Vec<Party>), Error> {
+        let signed = Signed::read(bytes)?;
+        Ok((signed.link, signed.signers.into_iter().map(|(party, _)| party).collect()))
+    }
+
+    /// The recovery key this link brings.
+    fn new_recovery(&self) -> Option<&RecoveryKeys> {
+        match &self.body {
+            Body::Genesis { recovery, .. } | Body::SetRecovery { recovery, .. } => recovery.as_ref(),
+            _ => None,
+        }
+    }
+
     /// What the signers sign: the content together with the list of who signs, so that nobody can drop one of two
     /// signatures and pass the rest off as another link.
     fn message(&self, signers: impl ExactSizeIterator<Item = Party>) -> Vec<u8> {
@@ -495,6 +543,8 @@ pub fn signers(link: &[u8]) -> Result<Vec<Party>, Malformed> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Left {
     pub seq: u64,
+    /// When, in milliseconds: see [`crate::merge::State::follow`].
+    pub at: u64,
     pub log: LogHead,
 }
 
@@ -565,6 +615,7 @@ impl Chain {
     /// Starts from the first link. `now` is Telegram's time in milliseconds, here and in [`Chain::apply`].
     pub fn genesis(bytes: &[u8], now: u64) -> Result<Self, Error> {
         let signed = Signed::read(bytes)?;
+        let new_recovery = signed.link.new_recovery().cloned();
         let Link { seq: 0, prev, at, body: Body::Genesis { account, device, recovery, rotations } } = signed.link
         else {
             return Err(Error::State);
@@ -575,13 +626,17 @@ impl Chain {
         if at > now.saturating_add(CLOCK_SKEW_MS) {
             return Err(Error::Time);
         }
-        let [(Party::Device(signer), signature)] = &signed.signers[..] else {
-            return Err(Error::Unauthorized);
+        let (signer, by_recovery) = match (&signed.signers[..], &new_recovery) {
+            ([signer], None) => (signer, None),
+            ([signer, (Party::NewRecovery, signature)], Some(keys)) => (signer, Some((&keys.sign, signature))),
+            _ => return Err(Error::Unauthorized),
         };
-        if *signer != device.id {
+        if signer.0 != Party::Device(device.id) {
             return Err(Error::Unauthorized);
         }
-        ed25519_verify(&device.sign, &signed.message, signature).map_err(|_| Error::Unauthorized)?;
+        for (key, signature) in [Some((&device.sign, &signer.1)), by_recovery].into_iter().flatten() {
+            ed25519_verify(key, &signed.message, signature).map_err(|_| Error::Unauthorized)?;
+        }
 
         let mut chain = Self {
             account,
@@ -718,6 +773,7 @@ impl Chain {
                     let device = self.device(id).filter(|device| device.active_at(last));
                     &device.ok_or(Error::Unauthorized)?.keys.sign
                 }
+                Party::NewRecovery => &signed.link.new_recovery().ok_or(Error::Unauthorized)?.sign,
             };
             ed25519_verify(key, &signed.message, signature).map_err(|_| Error::Unauthorized)?;
             if parties.contains(party) {
@@ -735,6 +791,7 @@ impl Chain {
             .filter(|scope| match party {
                 Party::Recovery => true,
                 Party::Device(id) => self.device(id).is_some_and(|device| device.member_at(*scope, last)),
+                Party::NewRecovery => false,
             })
             .collect()
     }
@@ -746,6 +803,7 @@ impl Chain {
                 let device = self.device(id).ok_or(Error::State)?;
                 if at.saturating_sub(device.joined_at) >= MATURITY_MS { Ok(()) } else { Err(Error::TooYoung) }
             }
+            Party::NewRecovery => Err(Error::Unauthorized),
         }
     }
 
@@ -755,7 +813,7 @@ impl Chain {
         match body {
             Body::Genesis { .. } => return Err(Error::State),
             Body::AddDevice { device } => {
-                let [_] = signers else { return Err(Error::Unauthorized) };
+                let [Party::Device(_)] = signers else { return Err(Error::Unauthorized) };
                 self.join(device, seq, at, false)?;
             }
             Body::Revoke { target, reason, log, rotations } => {
@@ -763,18 +821,43 @@ impl Chain {
                 if *signer == Party::Device(target) {
                     return Err(Error::Unauthorized);
                 }
-                if reason == RevokeReason::User {
+                let gone = self.device(&target).ok_or(Error::State)?.left.is_some();
+                if gone || reason == RevokeReason::User {
                     self.mature(signer, at)?;
                 }
-                self.remove_with_new_epochs(&target, log, rotations, signer, seq)?;
+                if gone {
+                    if !rotations.is_empty() || !self.lower(&target, log) {
+                        return Err(Error::State);
+                    }
+                } else {
+                    self.remove_with_new_epochs(&target, log, rotations, signer, seq, at)?;
+                }
             }
             Body::Reset { device, logs, rotations } => {
                 let [Party::Recovery] = signers else { return Err(Error::Unauthorized) };
-                if logs.len() != self.active(last).count() {
+                if !logs.is_sorted_by(|a, b| a.0 < b.0) {
                     return Err(Error::State);
                 }
-                for (id, log) in logs {
-                    self.leave(&id, log, seq)?;
+                let mut left = 0;
+                for device in &mut self.devices {
+                    let named =
+                        logs.binary_search_by_key(&device.keys.id, |(id, _)| *id).ok().map(|at| logs[at].1);
+                    left += usize::from(named.is_some());
+                    match (&mut device.left, named) {
+                        (None, Some(log)) => device.left = Some(Left { seq, at, log }),
+                        // A connected device was forgotten.
+                        (None, None) => return Err(Error::State),
+                        (Some(left), _) => {
+                            let log = named.unwrap_or_default();
+                            if log != left.log && log.seq >= left.log.seq {
+                                return Err(Error::State);
+                            }
+                            left.log = log;
+                        }
+                    }
+                }
+                if left != logs.len() {
+                    return Err(Error::State);
                 }
                 self.join(device, seq, at, true)?;
                 self.rotate(rotations, seq, &Scope::ALL)?;
@@ -782,7 +865,7 @@ impl Chain {
             }
             Body::SelfRemove { log } => {
                 let [Party::Device(id)] = signers else { return Err(Error::Unauthorized) };
-                self.leave(id, log, seq)?;
+                self.leave(id, log, seq, at)?;
             }
             Body::Rotate { rotations } => {
                 let [signer] = signers else { return Err(Error::Unauthorized) };
@@ -847,22 +930,12 @@ impl Chain {
                 }
             }
             Body::SetRecovery { recovery, ring } => {
-                match (&self.recovery, signers) {
-                    (Some(_), [Party::Recovery]) => {}
-                    // The first key: an old enough device, or the only one there is.
-                    (None, [signer]) => {
-                        if self.active(last).count() > 1 {
-                            self.mature(signer, at)?;
-                        }
-                    }
-                    // Replacing it without the old one takes two devices: a single stolen device must not be able
-                    // to take away the owner's last resort.
-                    (Some(_), [first @ Party::Device(_), second @ Party::Device(_)]) => {
-                        self.mature(first, at)?;
-                        self.mature(second, at)?;
-                    }
+                let signers = match signers {
+                    [signers @ .., Party::NewRecovery] if recovery.is_some() => signers,
+                    signers if recovery.is_none() => signers,
                     _ => return Err(Error::Unauthorized),
-                }
+                };
+                self.may_set_recovery(signers, at)?;
                 // `Sensitive` only if a signer has it; otherwise the recovery key gets it with the next epoch.
                 let scopes: Vec<_> = signers.iter().flat_map(|signer| self.scopes_of(signer, last)).collect();
                 self.check_ring(&ring, &scopes)?;
@@ -870,11 +943,32 @@ impl Chain {
                 if recovery.is_some() != main || (recovery.is_none() && !ring.is_empty()) {
                     return Err(Error::State);
                 }
+                // The old key opens the epochs in use.
+                if self.recovery.is_some() {
+                    Scope::ALL.into_iter().for_each(|scope| self.set_due(scope, seq));
+                }
                 self.recovery = recovery;
             }
         }
         self.at = at;
         Ok(())
+    }
+
+    /// Who sets, replaces or removes the recovery key, the owner's last resort.
+    fn may_set_recovery(&self, signers: &[Party], at: u64) -> Result<(), Error> {
+        match (&self.recovery, signers) {
+            // Only the old key itself. There is no other way, whatever devices sign.
+            (Some(_), [Party::Recovery]) => Ok(()),
+            // The first key: an old enough device, or the only one there has ever been, not the last one left.
+            (None, [signer @ Party::Device(_)]) => {
+                if self.devices.len() > 1 {
+                    self.mature(signer, at)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(Error::Unauthorized),
+        }
     }
 
     fn join(&mut self, keys: DeviceKeys, seq: u64, at: u64, sensitive: bool) -> Result<(), Error> {
@@ -890,16 +984,24 @@ impl Chain {
         Ok(())
     }
 
-    fn leave(&mut self, id: &Id, log: LogHead, seq: u64) -> Result<(), Error> {
+    fn leave(&mut self, id: &Id, log: LogHead, seq: u64, at: u64) -> Result<(), Error> {
         let device = self.devices.iter_mut().find(|device| device.keys.id == *id && device.left.is_none());
         let device = device.ok_or(Error::State)?;
         let sensitive = device.member_at(Scope::Sensitive, seq);
-        device.left = Some(Left { seq, log });
+        device.left = Some(Left { seq, at, log });
         self.set_due(Scope::Main, seq);
         if sensitive {
             self.set_due(Scope::Sensitive, seq);
         }
         Ok(())
+    }
+
+    /// Ends the log of a device that has left earlier than it does now.
+    fn lower(&mut self, id: &Id, log: LogHead) -> bool {
+        let left = self.devices.iter_mut().find(|device| device.keys.id == *id).and_then(|d| d.left.as_mut());
+        let Some(left) = left.filter(|left| log.seq < left.log.seq) else { return false };
+        left.log = log;
+        true
     }
 
     /// Removes `target`; the signer gives new epochs of every scope it can. If the target held `Sensitive` and the
@@ -911,11 +1013,12 @@ impl Chain {
         rotations: Vec<Rotation>,
         signer: &Party,
         seq: u64,
+        at: u64,
     ) -> Result<(), Error> {
         let held = self.scopes_of(&Party::Device(*target), seq - 1);
         let mut scopes = self.scopes_of(signer, seq - 1);
         scopes.retain(|scope| held.contains(scope));
-        self.leave(target, log, seq)?;
+        self.leave(target, log, seq, at)?;
         // With the last member gone there is nobody to seal a new epoch of `Sensitive` to.
         scopes.retain(|scope| self.recovery.is_some() || self.members(*scope, seq).next().is_some());
         self.rotate(rotations, seq, &scopes)?;
@@ -962,7 +1065,11 @@ impl Chain {
                 return Err(Error::State);
             }
             done.push(scope);
-            if previous.is_some() != (epoch > 0 && !anew) {
+            let fits = match previous {
+                Some(previous) => !anew && previous.epoch < epoch,
+                None => anew || epoch == 0,
+            };
+            if !fits {
                 return Err(Error::State);
             }
             let mut to = Vec::new();
@@ -970,6 +1077,7 @@ impl Chain {
                 let known = match party {
                     Party::Recovery => self.recovery.is_some(),
                     Party::Device(id) => self.device(id).is_some_and(|device| device.member_at(scope, seq)),
+                    Party::NewRecovery => false,
                 };
                 if !known || to.contains(party) {
                     return Err(Error::State);

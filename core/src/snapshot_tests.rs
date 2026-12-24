@@ -4,8 +4,9 @@ use crate::chain::tests::*;
 use crate::envelope::{Accepted, Envelope};
 use crate::keys::Purpose;
 use crate::keys::scope_key;
+use crate::merge::Terms;
 use crate::record::{
-    Body, Content, Copy, EraseMessages, MsgKey, Peer, PeerKind, Server, SettingKey, Text, Value,
+    Body, Content, Copy, EraseMessages, MsgId, MsgKey, Peer, PeerKind, Server, SettingKey, Text, Value,
     decode as read_record, encode, flags,
 };
 use alloc::string::String;
@@ -20,10 +21,13 @@ fn place(chain: &Chain) -> Place {
     Place { account: chain.account, user: USER, scope: Scope::Main, epoch: 0, blob: [7; 16] }
 }
 
+fn key(id: u32) -> MsgKey {
+    MsgKey { peer: PEER, date: 1, id }
+}
+
 fn copy(id: u32, words: String) -> Body {
     let content = Content {
         from: None,
-        date: 1,
         edited: None,
         topic: None,
         group: None,
@@ -37,12 +41,13 @@ fn copy(id: u32, words: String) -> Body {
         views: None,
         reactions: vec![],
     };
-    Body::Copy(Copy { key: MsgKey { peer: PEER, id }, captured: 100, flags: flags::DELETED, content })
+    Body::Copy(Copy { key: key(id), captured: 100, flags: flags::DELETED, content })
 }
 
 fn write_all(place: &Place, logs: &[Log], state: &State) -> (Vec<Vec<u8>>, Announcement) {
-    let mut parts = Vec::new();
-    let announcement = write(place, &SECRET, logs, state, NOW, &mut |part| parts.push(part)).unwrap();
+    let (mut parts, terms) = (Vec::new(), state.terms(NOW));
+    let mut out = |part| parts.push(part);
+    let announcement = write(place, &SECRET, &genesis(false), logs, state, terms, &mut out).unwrap();
     (parts, announcement)
 }
 
@@ -86,7 +91,7 @@ fn a_new_device_starts_from_a_snapshot() {
     for n in 1..=5 {
         write_one(&mut log, &mut state, copy(n, "text".into()));
     }
-    let erase = Body::EraseMessages(EraseMessages { peer: PEER, ids: vec![2], until: None });
+    let erase = Body::EraseMessages(EraseMessages { peer: PEER, ids: vec![key(2).within()], until: None });
     write_one(&mut log, &mut state, erase);
     let (parts, announcement) = write_all(&place(&chain), core::slice::from_ref(&log), &state);
     let tail = [
@@ -106,7 +111,7 @@ fn a_new_device_starts_from_a_snapshot() {
         started.apply(id(1), body, NOW);
     }
     assert!(started == state && logs[0] == log);
-    assert!(started.is_erased(&MsgKey { peer: PEER, id: 2 }));
+    assert!(started.is_erased(&key(2)));
 }
 
 #[test]
@@ -151,10 +156,10 @@ fn old_copies_are_left_out() {
     let chain = genesis(false);
     let mut state = State::default();
     state.apply(id(1), copy(1, "text".into()), NOW); // saved long ago
-    let erase = Body::EraseMessages(EraseMessages { peer: PEER, ids: vec![2], until: None });
+    let erase = Body::EraseMessages(EraseMessages { peer: PEER, ids: vec![key(2).within()], until: None });
     state.apply(id(1), erase, NOW);
     let read = |state: &State| read_all(place(&chain), &write_all(&place(&chain), &[], state).0).unwrap().state;
-    let message = |id| MsgKey { peer: PEER, id };
+    let message = |id| key(id);
     assert!(read(&state).item(&message(1)).is_some());
     let key = SettingKey::Server(Server::KeepCopies);
     let change = state.change(id(1), key, Value::Number(30), NOW * 1000);
@@ -162,6 +167,13 @@ fn old_copies_are_left_out() {
     let started = read(&state);
     assert!(state.item(&message(1)).is_some() && started.item(&message(1)).is_none());
     assert!(started.is_erased(&message(2)));
+
+    // The other scope goes by the same terms, though it does not hold them.
+    let (sensitive, mut parts) = (Place { scope: Scope::Sensitive, ..place(&chain) }, Vec::new());
+    let mut other = State::default();
+    other.apply(id(1), copy(1, "text".into()), NOW);
+    write(&sensitive, &SECRET, &chain, &[], &other, state.terms(NOW), &mut |part| parts.push(part)).unwrap();
+    assert!(read_all(sensitive, &parts).unwrap().state == State::default());
 }
 
 #[test]
@@ -251,10 +263,167 @@ fn heads_must_agree_with_the_chain() {
         |device, seq, hash, chain_seq| Log { device, head: LogHead { seq, hash: [hash; 32] }, chain_seq };
     assert_eq!(confirm(covered(id(2), 3, 3, 1)), Ok(()));
     assert_eq!(confirm(covered(id(2), 2, 8, 1)), Ok(()));
-    assert_eq!(confirm(covered(id(2), 3, 4, 1)), Err(Error::Fork));
-    assert_eq!(confirm(covered(id(2), 4, 4, 1)), Err(Error::Fork));
+    assert_eq!(confirm(covered(id(2), 3, 4, 1)), Err(Error::Outdated));
+    assert_eq!(confirm(covered(id(2), 4, 4, 1)), Err(Error::Outdated));
     assert_eq!(confirm(covered(id(5), 1, 1, 1)), Err(Error::NeedChain));
-    assert_eq!(confirm(covered(id(1), 1, 1, 9)), Err(Error::NeedChain));
+    assert_eq!(confirm(covered(id(2), 1, 1, 9)), Err(Error::NeedChain));
+    // It names more of its author's log than there was when it was announced.
+    assert_eq!(confirm(covered(id(1), 1, 1, 0)), Err(Error::NotAnnounced));
+}
+
+#[test]
+fn a_snapshot_comes_before_its_announcement() {
+    let chain = genesis(false);
+    let mut log = Log::new(id(1));
+    let first = append(&mut log, &chain, &copy(1, "text".into()));
+    let covered = Log { head: LogHead { seq: 2, hash: [2; 32] }, ..log.clone() };
+    for (covered, expected) in [(log.clone(), None), (covered, Some(Error::NotAnnounced))] {
+        let (parts, announcement) = write_all(&place(&chain), &[covered], &State::default());
+        let mut log = Log::new(id(1));
+        log.accept(&chain, &first).unwrap();
+        let envelope = append(&mut log, &chain, &Body::Snapshot(announcement.clone()));
+        let pending = read_all(place(&chain), &parts).unwrap();
+        let result = pending.confirm(&chain, &log, &envelope.header, &announcement);
+        assert_eq!(result.err(), expected);
+    }
+}
+
+/// Device 2 leaves, and only then others learn where its log has ended.
+#[test]
+fn what_never_counted_does_not_go_on_in_snapshots() {
+    let mut chain = genesis(false);
+    add(&mut chain, START, 2, device(1)).unwrap();
+    let before = chain.clone();
+    let mut theirs = Log::new(id(2));
+    append(&mut theirs, &chain, &copy(1, "text".into()));
+    let end = theirs.head;
+    append(&mut theirs, &chain, &copy(2, "text".into()));
+    let gone = revoke(2, RevokeReason::SessionEnded, end, vec![rotation(Scope::Main, 1, &[device(1)])]);
+    step(&mut chain, START, gone, &[device(1)]).unwrap();
+    let ended = [Log { head: end, ..theirs.clone() }];
+    let try_write = |logs: &[Log], state: &State| {
+        write(&place(&chain), &SECRET, &chain, logs, state, Terms::default(), &mut |_| ()).map(|_| ())
+    };
+    let bomb = |author: u8| {
+        let later = NOW + 30 * AHEAD;
+        let mut state = State::default();
+        let erase = EraseMessages { peer: PEER, ids: vec![], until: Some(later as u32) };
+        state.apply(id(author), Body::EraseMessages(erase), later);
+        (state, later)
+    };
+    let clean = State::default();
+    assert_eq!(try_write(&ended, &clean), Ok(()));
+    assert_eq!(try_write(&[theirs.clone()], &clean), Err(Error::Rebuild));
+    assert_eq!(try_write(&ended, &bomb(2).0), Err(Error::Rebuild));
+    assert_eq!(try_write(&ended, &bomb(1).0), Ok(()));
+
+    // Written before that was known, by device `n`.
+    let confirm = |n: u8, covered: &[Log], state: &State, now: u64| {
+        let (parts, announcement) = write_all(&place(&chain), covered, state);
+        let mut log = if n == 2 { ended[0].clone() } else { Log::new(id(n)) };
+        let envelope = append(&mut log, &before, &Body::Snapshot(announcement.clone()));
+        let mut opening = Opening::new(place(&chain), &SECRET, now);
+        opening.add(&parts[0], true)?;
+        let mut chain = before.clone();
+        let gone = revoke(
+            2,
+            RevokeReason::SessionEnded,
+            if n == 2 { log.head } else { end },
+            vec![rotation(Scope::Main, 1, &[device(1)])],
+        );
+        step(&mut chain, START, gone, &[device(1)]).unwrap();
+        opening.finish()?.confirm(&chain, &log, &envelope.header, &announcement).map(|_| ())
+    };
+    let (late, later) = bomb(2);
+    assert_eq!(confirm(1, &ended, &clean, NOW), Ok(()));
+    assert_eq!(confirm(1, &[theirs], &clean, NOW), Err(Error::Outdated));
+    assert_eq!(confirm(1, &ended, &late, later), Err(Error::Outdated));
+    assert_eq!(confirm(1, &ended, &late, NOW), Err(Error::Malformed)); // nobody can have merged it yet
+    // Its own snapshot says that the record was of another device.
+    assert_eq!(confirm(2, &ended, &bomb(1).0, later), Err(Error::Outdated));
+    assert_eq!(confirm(2, &ended, &clean, later), Ok(()));
+}
+
+/// The writer has an older version than the reader, or a newer one.
+#[test]
+fn snapshots_between_versions() {
+    let chain = genesis(false);
+    let here = place(&chain);
+    let mut state = State::default();
+    state.keep(id(1), encode(USER, &copy(1, "text".into())));
+    let (parts, announcement) = write_all(&here, &[], &state);
+    let mut log = Log::new(id(1));
+    let envelope = append(&mut log, &chain, &Body::Snapshot(announcement.clone()));
+    let pending = read_all(here, &parts).unwrap();
+    let read = pending.confirm(&chain, &log, &envelope.header, &announcement).unwrap();
+    assert!(read.item(&key(1)).is_some());
+
+    let mut parts = Vec::new();
+    let mut packer = Packer {
+        key: snapshot_key(&SECRET, here.scope, here.epoch, &here.blob),
+        context: here.context(),
+        out: &mut |part| parts.push(part),
+        index: 0,
+        digest: Digest::default(),
+        entries: 0,
+        bytes: Vec::new(),
+    };
+    packer.add(&Vec::<Covered>::new()).unwrap();
+    packer.add(&vec![99u32, 1]).unwrap(); // an entry of kind 99
+    packer.flush(true).unwrap();
+    assert_eq!(read_all(here, &parts).unwrap_err(), Error::Unknown);
+}
+
+/// Device 2 has read the log past records of `Sensitive` when it joins that scope.
+#[test]
+fn a_scope_joined_later_is_read_from_its_snapshot() {
+    let chain = genesis(false);
+    let sealed = |log: &mut Log, scope: Scope, body: &Body| {
+        let header = log.next(&chain, scope).unwrap();
+        let key = scope_key(&SECRET, scope, 0, Purpose::Record);
+        let nonce = [header.log_seq as u8; 24];
+        let envelope = Envelope::seal(header, &key, nonce, &[1; 32], &encode(USER, body)).unwrap();
+        log.accept(&chain, &envelope).unwrap();
+        envelope
+    };
+    let (mut log, mut state, mut envelopes) = (Log::new(id(1)), State::default(), Vec::new());
+    let sensitive = Place { scope: Scope::Sensitive, ..place(&chain) };
+    let mut snapshot = None;
+    for n in 1..=8 {
+        let scope = if n % 2 == 0 { Scope::Sensitive } else { Scope::Main };
+        envelopes.push(sealed(&mut log, scope, &copy(n, "text".into())));
+        if scope == Scope::Sensitive {
+            state.apply(id(1), copy(n, "text".into()), NOW);
+        }
+        if n == 4 {
+            snapshot = Some(write_all(&sensitive, core::slice::from_ref(&log), &state));
+            let announcement = Body::Snapshot(snapshot.as_ref().unwrap().1.clone());
+            envelopes.push(sealed(&mut log, Scope::Sensitive, &announcement));
+        }
+    }
+    let (parts, announcement) = snapshot.unwrap();
+    let pending = read_all(sensitive, &parts).unwrap();
+    // From its own logs it would miss all of them.
+    assert_eq!(start(&[log.clone()], &[pending.logs()]).unwrap(), [log.clone()]);
+    let mut own = start(&[], &[pending.logs()]).unwrap().remove(0);
+    assert_eq!(own.head.seq, 4);
+    let mut kept = Vec::new();
+    let mut announced = None;
+    for envelope in &envelopes {
+        if own.accept(&chain, envelope).unwrap() == Accepted::Known || envelope.header.scope != Scope::Sensitive {
+            continue;
+        }
+        let key = scope_key(&SECRET, Scope::Sensitive, 0, Purpose::Record);
+        match read_record(USER, &envelope.open(&key).unwrap()).unwrap() {
+            Body::Snapshot(_) => announced = Some(envelope.header.clone()),
+            body => kept.push(body),
+        }
+    }
+    let mut read = pending.confirm(&chain, &own, &announced.unwrap(), &announcement).unwrap();
+    kept.into_iter().for_each(|body| {
+        read.apply(id(1), body, NOW);
+    });
+    assert!(own == log && read == state);
 }
 
 #[test]
@@ -288,7 +457,8 @@ fn measure() {
         state.apply(id(1), copy(n, "a message of an ordinary length, give or take".repeat(3)), NOW);
     }
     let erase = |ids| Body::EraseMessages(EraseMessages { peer: PEER, ids, until: None });
-    state.apply(id(1), erase((300_000..1_300_000).collect()), NOW);
+    let ids = (300_000..1_300_000).map(|id| MsgId { date: 1, id }).collect();
+    state.apply(id(1), erase(ids), NOW);
     let applied = started.elapsed();
     let started = std::time::Instant::now();
     let (parts, _) = write_all(&place(&chain), &[], &state);

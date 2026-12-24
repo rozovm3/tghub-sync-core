@@ -78,6 +78,7 @@ impl Writer {
     }
 }
 
+#[derive(Clone)]
 pub struct Reader<'a> {
     input: &'a [u8],
 }
@@ -94,13 +95,17 @@ impl<'a> Reader<'a> {
     }
 
     fn head(&mut self, major: u8) -> Result<u64, Malformed> {
-        let first = self.take(1)?[0];
-        if first >> 5 != major {
-            return Err(Malformed);
+        match self.any_head()? {
+            (found, value) if found == major => Ok(value),
+            _ => Err(Malformed),
         }
-        let info = first & 0x1f;
+    }
+
+    fn any_head(&mut self) -> Result<(u8, u64), Malformed> {
+        let first = self.take(1)?[0];
+        let (major, info) = (first >> 5, first & 0x1f);
         if info < 24 {
-            return Ok(info.into());
+            return Ok((major, info.into()));
         }
         let size = match info {
             24..=27 => 1usize << (info - 24),
@@ -109,7 +114,7 @@ impl<'a> Reader<'a> {
         let value = self.take(size)?.iter().fold(0u64, |value, byte| value << 8 | u64::from(*byte));
         // The shortest head only: a value that fits the previous size is malformed here.
         let least = if size == 1 { 24 } else { 1u64 << (size * 4) };
-        if value < least { Err(Malformed) } else { Ok(value) }
+        if value < least { Err(Malformed) } else { Ok((major, value)) }
     }
 
     pub fn uint(&mut self) -> Result<u64, Malformed> {
@@ -149,6 +154,30 @@ impl<'a> Reader<'a> {
             self.input = &self.input[1..];
         }
         found
+    }
+
+    /// Passes over one value, whatever it is.
+    pub fn skip(&mut self) -> Result<(), Malformed> {
+        // Counted rather than called again for what is inside, so that depth costs nothing.
+        let mut left: u64 = 1;
+        while left > 0 {
+            left -= 1;
+            if self.null() {
+                continue;
+            }
+            match self.any_head()? {
+                (UINT, _) => {}
+                (major @ (BYTES | TEXT), len) => {
+                    let value = self.take(usize::try_from(len).map_err(|_| Malformed)?)?;
+                    if major == TEXT && core::str::from_utf8(value).is_err() {
+                        return Err(Malformed);
+                    }
+                }
+                (ARRAY, len) if len <= self.input.len() as u64 => left += len,
+                _ => return Err(Malformed),
+            }
+        }
+        Ok(())
     }
 
     /// The whole input must have been read.
@@ -202,6 +231,25 @@ mod tests {
             for value in [(1u64 << bits) - 1, 1 << bits, (1 << bits) + 1] {
                 assert_eq!(Reader::new(&uint(value)).uint(), Ok(value));
             }
+        }
+    }
+
+    #[test]
+    fn any_value_can_be_passed_over() {
+        let mut writer = Writer::new();
+        writer.array(4).uint(u64::MAX).array(2).bytes(&[1, 2]).text("\u{fc}").array(0).null().uint(7);
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!((reader.skip(), reader.uint()), (Ok(()), Ok(7)));
+        for index in 0..bytes.len() - 1 {
+            assert_eq!(Reader::new(&bytes[..index]).skip(), Err(Malformed));
+        }
+        let deep = [&[0x81; 1_000_000][..], &[0]].concat();
+        assert_eq!(Reader::new(&deep).skip(), Ok(()));
+        for bytes in
+            [&[0x18, 0x17][..], &[0x20], &[0x61, 0xff], &[0xf5], &[0xa0], &[0x9b, 0xff, 0, 0, 0, 0, 0, 0, 0]]
+        {
+            assert_eq!(Reader::new(bytes).skip(), Err(Malformed), "{bytes:02x?}");
         }
     }
 

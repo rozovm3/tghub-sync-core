@@ -188,4 +188,24 @@ macro_rules! variants {
     };
 }
 
-pub(crate) use {code, structure, variants};
+/// Encoding of whole messages.
+macro_rules! message {
+    ($($name:ident)+) => { $(
+        impl $name {
+            pub fn encode(&self) -> Vec<u8> {
+                let mut w = Writer::new();
+                self.write(&mut w);
+                w.finish()
+            }
+
+            pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+                let mut r = Reader::new(bytes);
+                let value = Self::read(&mut r)?;
+                r.finish()?;
+                Ok(value)
+            }
+        }
+    )+ };
+}
+
+pub(crate) use {code, message, structure, variants};

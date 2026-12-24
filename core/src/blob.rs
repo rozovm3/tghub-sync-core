@@ -11,12 +11,15 @@ pub const PART: usize = 1024 * 1024;
 /// What encryption adds to a part.
 pub const TAG: usize = 16;
 
+/// The largest file. Telegram's are far smaller.
+pub const MAX_SIZE: u64 = 1 << 40;
+
 /// How many parts a file of `size` bytes has; an empty one has one as well.
 pub fn parts(size: u64) -> u64 {
     size.div_ceil(PART as u64).max(1)
 }
 
-/// The size of an encrypted file.
+/// The size of an encrypted file; `size` is [`MAX_SIZE`] at most.
 pub fn sealed_size(size: u64) -> u64 {
     size + parts(size) * TAG as u64
 }

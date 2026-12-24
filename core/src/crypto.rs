@@ -28,6 +28,20 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
+/// SHA-256 of what comes in pieces.
+#[derive(Clone, Default)]
+pub struct Hasher(Sha256);
+
+impl Hasher {
+    pub fn add(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
 /// HKDF-SHA-256 (RFC 5869): fills `out` from `ikm`, `salt` and `info`.
 pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), Error> {
     Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, out).map_err(|_| Error::Length)
@@ -138,6 +152,15 @@ impl CryptoRng for Given<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hash_in_pieces() {
+        let mut hasher = Hasher::default();
+        hasher.add(b"ab");
+        hasher.add(b"");
+        hasher.add(b"c");
+        assert_eq!(hasher.finish(), sha256(b"abc"));
+    }
 
     #[test]
     fn sealed_secrets() {
