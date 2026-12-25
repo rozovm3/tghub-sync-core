@@ -1357,22 +1357,172 @@ fn a_silent_device() {
     assert_eq!(world.warnings(a), [Warning::Silent(device)]);
 }
 
-/// "Seen" marks do not tell the server when I read.
+fn seen(id: u32) -> Body {
+    Body::Seen(Seen { peer: PEER, root: None, last: at(id) })
+}
+
+fn envelopes(world: &World, who: usize) -> u64 {
+    world.server.logs.get(&world.phones[who].engine.id()).map_or(0, |log| log.log.head.seq)
+}
+
+/// The first "seen" mark goes at once. Then they go together: at most every 3 seconds, and of a chat only the last one.
 #[test]
-fn seen_marks_go_together_and_later() {
+fn seen_marks_go_at_once() {
     let mut world = World::new();
     let a = world.first();
     let b = world.connect(a);
     world.pass(DAY);
-    let before = world.server.position;
-    for id in 1..50 {
-        world.record(a, Scope::Main, Body::Seen(Seen { peer: PEER, root: None, last: at(id) }));
-        world.settle_for(20 * 1000);
+    // Nothing else is to wake it: no call is held open.
+    world.phones[a].listens = false;
+    world.must(a, Command::Listen(false));
+    world.pass(MINUTE);
+    let before = envelopes(&world, a);
+    world.record(a, Scope::Main, seen(1));
+    world.work();
+    assert_eq!((envelopes(&world, a), world.phones[b].view.seen[&(PEER, None)]), (before + 1, at(1)));
+    world.record(a, Scope::Main, seen(2));
+    world.work();
+    assert!(world.phones[a].tasks.is_empty() && envelopes(&world, a) == before + 1);
+    assert!(world.phones[a].wake.is_some_and(|wake| wake <= world.now + 3000));
+    world.settle_for(3000);
+    assert_eq!((envelopes(&world, a), world.phones[b].view.seen[&(PEER, None)]), (before + 2, at(2)));
+
+    // Whoever goes on reading.
+    let (start, mut sent) = (world.now, 2);
+    for id in 3..200 {
+        world.record(a, Scope::Main, seen(id));
+        assert_eq!(world.phones[a].engine.queue.len(), 1);
+        world.settle_for(1200);
+        if world.phones[a].engine.queue.is_empty() {
+            sent = id;
+        }
+        assert!(id - sent < 3, "{id} {sent}");
     }
-    assert!(world.server.position - before <= 2);
+    let (time, sent) = (world.now - start, envelopes(&world, a) - before - 2);
+    assert!((time / 3700..=time / 3000 + 1).contains(&sent), "{sent} in {time}");
+    world.settle_for(10_000);
+    assert_eq!(world.phones[b].view.seen[&(PEER, None)], at(199));
+    assert!(world.phones[a].engine.queue.is_empty());
+    world.phones[a].listens = true;
+    world.must(a, Command::Listen(true));
     world.pass(HOUR);
-    assert_eq!(world.phones[b].view.seen[&(PEER, None)], at(49));
     world.check(&[a, b]);
+}
+
+/// Whatever else goes takes them along, and the next ones wait from then on.
+#[test]
+fn seen_marks_go_with_others() {
+    let mut world = World::new();
+    let a = world.first();
+    let b = world.connect(a);
+    world.pass(DAY);
+    let there = |world: &World| world.phones[b].view.seen[&(PEER, None)].id;
+    world.record(a, Scope::Main, seen(1));
+    world.work();
+    world.record(a, Scope::Main, seen(2));
+    world.work();
+    assert_eq!(there(&world), 1);
+    world.copy(a, 1, "words");
+    world.work();
+    assert_eq!(there(&world), 2);
+    world.record(a, Scope::Main, seen(3));
+    world.settle_for(2500);
+    assert_eq!(there(&world), 2);
+    world.settle_for(500);
+    assert_eq!(there(&world), 3);
+    world.pass(HOUR);
+    world.check(&[a, b]);
+}
+
+/// A record that cannot go does not take them along: they keep their pace, and do not wait for it.
+#[test]
+fn seen_marks_beside_what_cannot_go() {
+    let mut world = World::new();
+    let a = world.first();
+    let b = world.connect(a);
+    world.pass(DAY);
+    world.phones[a].engine.secrets.retain(|(scope, _), _| *scope == Scope::Main);
+    let captured = seconds(&world);
+    world.record(a, Scope::Sensitive, copy(1, captured, "words"));
+    world.pass(MINUTE);
+    let before = envelopes(&world, a);
+    for id in 1..4 {
+        world.record(a, Scope::Main, seen(id));
+        world.work();
+    }
+    assert_eq!((envelopes(&world, a), world.phones[b].view.seen[&(PEER, None)]), (before + 1, at(1)));
+    world.settle_for(3000);
+    assert_eq!((envelopes(&world, a), world.phones[b].view.seen[&(PEER, None)]), (before + 2, at(3)));
+    assert_eq!(world.phones[a].engine.queue.len(), 1);
+}
+
+/// The time of the last ones is saved. If the clock was ahead then, the next ones do not wait for it.
+#[test]
+fn seen_marks_after_the_clock_has_gone_back() {
+    for restarts in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let b = world.connect(a);
+        world.pass(DAY);
+        // Not so far that the engine would notice.
+        world.phones[a].ahead = 4 * MINUTE;
+        world.record(a, Scope::Main, seen(1));
+        world.work();
+        world.record(a, Scope::Main, seen(2));
+        world.work();
+        assert_eq!(world.phones[b].view.seen[&(PEER, None)], at(1));
+        world.phones[a].ahead = 0;
+        if restarts {
+            world.restart(a);
+        }
+        world.must(a, Command::Tick(()));
+        world.work();
+        assert_eq!(world.phones[b].view.seen[&(PEER, None)], at(2), "{restarts}");
+        world.pass(HOUR);
+        world.check(&[a, b]);
+    }
+}
+
+/// What has been handed out comes again only if the rows of that output were not saved. A client that has saved them and
+/// lost the events, or its own messages, has to ask with `Show`.
+#[test]
+fn what_a_start_hands_out() {
+    use world::Trouble::{DiesAfterSaving, DiesBeforeSaving};
+    let came = |events: &[Event]| {
+        let copy = |event: &&Event| matches!(event, Event::Merged(Merged { body: Body::Copy(_), .. }));
+        events.iter().filter(copy).count()
+    };
+    for (trouble, most) in [(DiesBeforeSaving, 2), (DiesAfterSaving, 1)] {
+        let mut times = BTreeSet::new();
+        for place in 1..12 {
+            let mut world = World::new();
+            let a = world.first();
+            let b = world.connect(a);
+            world.pass(DAY);
+            world.phones[b].online = false;
+            world.copy(a, 1, "words");
+            world.settle();
+            (world.phones[a].online, world.phones[b].online) = (false, true);
+            world.phones[b].events.clear();
+            world.trouble = Some((trouble, world.outputs + place));
+            world.must(b, Command::Listen(true));
+            world.pass(HOUR);
+            times.insert(came(&world.phones[b].events));
+            assert_eq!(world.phones[b].view.shown.copies.len(), 1);
+
+            world.trouble = None;
+            world.phones[b].events.clear();
+            world.restart(b);
+            world.pass(HOUR);
+            let telling = |event: &Event| {
+                matches!(event, Event::Merged(_) | Event::Erased(_) | Event::Hidden(_) | Event::Gone(_))
+            };
+            assert!(!world.phones[b].events.iter().any(telling));
+            world.must(b, Command::Show(None));
+            assert_eq!(came(&world.phones[b].events), 1);
+        }
+        assert_eq!(times, (1..=most).collect(), "{trouble:?}");
+    }
 }
 
 /// Anything, on any of three devices, with trouble all the time. In some stories one of them is stolen, but

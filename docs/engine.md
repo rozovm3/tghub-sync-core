@@ -37,7 +37,8 @@ That is the whole loop. Everything below is about its parts.
 
 1. **Events before changes.** Once the changes are saved the engine will not tell of the same thing again. If the
    application dies between the two, it does, so handling an event twice must do no harm. If the client's messages and
-   the rows are in one database, one transaction for both is best.
+   the rows are in one database, one transaction for both is best. If not, handled means **saved**: messages that are only
+   in memory, to be written later, are lost if the application dies after the rows were saved.
 2. **Changes before tasks.** An envelope is saved before it is sent. Otherwise a crash could give one number in the log
    to two different records, and the other devices would take this one for a forger.
 3. If saving fails, **start no tasks**: close the engine and open it again from what is saved.
@@ -182,6 +183,9 @@ the engine meets them again, once it has reached the server. All other warnings 
 come once: keep them until the user has seen them. Uploads and downloads go on by themselves; giving the same `Upload`
 or `Download` again changes nothing, so a client that does not remember may repeat it.
 
+A start does not bring the messages again, nor what was `Erased` or `Gone`. A client that may have lost some of its own
+calls `Show(None)`.
+
 
 `Listen(true)` when the application is in use: the engine reads what is new and then keeps a call open for more, so
 news arrive at once. `Listen(false)` when it is not: the engine finishes reading and sending and rests. In a background
@@ -203,6 +207,10 @@ are the engine's own.
 - `TGSYNC_TOO_LONG`: such a message stays on this device only.
 - Records of the service chat 777000 are `TGSYNC_INVALID`. Do not save secret chats: there is no kind for them.
 - The engine keeps settings and the time of each by itself. Pass a setting when the user changes it, not at every start.
+- `Seen` marks go out at once, further ones after 3 seconds, of each chat only the last one, or earlier together with
+  another record. During those seconds no task may be running: so before the application is closed or suspended, call
+  `Listen(false)` and go on, with the timer, until `queued` is 0, but no longer than about 5 seconds: without a network, or
+  with a full server, it stays above that. What has not gone by then goes after the next start.
 
 **Erasing.** `ids` lists what this device has. With `until` (now, in seconds) it also covers what other devices have
 saved by then and not sent yet: use it for "delete everything in this chat". Erasing a message erases its versions. Two

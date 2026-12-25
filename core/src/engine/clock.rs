@@ -39,7 +39,7 @@ impl Engine {
         let soon = now.saturating_add(HOUR);
         let pauses = [&mut self.link_pause, &mut self.rebuild_at, &mut self.snapshot_pause, &mut self.heal_at];
         let pauses = pauses.into_iter().chain(self.lanes.iter_mut().map(|lane| &mut lane.retry_at));
-        let pauses = pauses.chain(&mut self.seen_due).chain(self.no_room.iter_mut().map(|(_, until)| until));
+        let pauses = pauses.chain(self.no_room.iter_mut().map(|(_, until)| until));
         pauses.for_each(|at| *at = (*at).min(soon));
         if self.room.until().is_some_and(|until| until > soon) {
             self.room = logs::Room::Free;

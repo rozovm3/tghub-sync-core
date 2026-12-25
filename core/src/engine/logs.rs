@@ -33,9 +33,9 @@ const REMOVED_VERSIONS: usize = 50;
 const REMOVED_FILES: usize = 160;
 /// Random bytes that sealing leaves for the other lanes.
 pub(super) const SPARE_RANDOM: usize = 1024;
-/// "Seen" marks go together, at most so often and with a random delay of up to a third of it: when I read what is
-/// nobody's business.
-const SEEN_PAUSE: u64 = 30 * MINUTE;
+/// "Seen" marks go at once, but by themselves at most so often. The server may guess from that when somebody reads, but
+/// not in which chat.
+const SEEN_PAUSE: u64 = 3 * 1000;
 /// A call for news that comes back empty sooner did not wait.
 const SHORTEST_WAIT: u64 = 1000;
 const CONFIRM_PAUSE: u64 = 10 * MINUTE;
@@ -358,9 +358,12 @@ impl Engine {
     /// pointless, and whoever writes should know what he answers.
     pub(super) fn seal(&mut self, at: &mut Moment) -> bool {
         let now = at.now;
-        self.wait_with_seen(at);
         self.drop_moot(now);
-        let sealed_to = self.queue.iter().map(|(key, queued)| (*key, queued.scope)).collect::<Vec<_>>();
+        let seen_waits = self.seen_waits(now);
+        let is_seen = |queued: &Queued| matches!(queued.body, Body::Seen(_));
+        // They go last: with anything else that goes, but not before their time because of something that cannot go.
+        let (marks, others): (Vec<_>, Vec<_>) = self.queue.iter().partition(|(_, queued)| is_seen(queued));
+        let sealed_to: Vec<_> = others.iter().chain(&marks).map(|(key, queued)| (**key, queued.scope)).collect();
         let mut keys: BTreeMap<Scope, Option<(Secret, Secret)>> = BTreeMap::new();
         let mut log = self.own_log();
         let first = log.head.seq + 1;
@@ -374,9 +377,9 @@ impl Engine {
             let (Some(queued), Some(chain), Some(me)) = (self.queue.get(&key), &self.chain, &self.me) else {
                 break;
             };
-            let is_seen = matches!(queued.body, Body::Seen(_));
-            if is_seen && self.seen_due.is_some_and(|due| due > now) && self.meta.leave.is_none() {
-                continue;
+            let is_seen = is_seen(queued);
+            if is_seen && seen_waits && batch.is_empty() {
+                break;
             }
             if self.states[scope as usize].is_moot(&queued.body) {
                 continue;
@@ -419,12 +422,14 @@ impl Engine {
         true
     }
 
-    fn wait_with_seen(&mut self, at: &mut Moment) {
-        let waits = self.queue.values().any(|queued| matches!(queued.body, Body::Seen(_)));
-        if waits && self.seen_due.is_none() {
-            let delay = u64::from(u32::from_be_bytes(at.random.take())) % (SEEN_PAUSE / 3);
-            self.seen_due = Some(self.meta.seen_sent.saturating_add(SEEN_PAUSE).max(at.now) + delay);
-        }
+    /// Whether "seen" marks by themselves are to wait, and until when if there are any.
+    fn seen_waits(&mut self, now: u64) -> bool {
+        let due = self.meta.seen_sent.saturating_add(SEEN_PAUSE);
+        // The clock may have gone back since.
+        let waits = self.meta.seen_sent <= now && now < due && self.meta.leave.is_none();
+        let any = self.queue.values().any(|queued| matches!(queued.body, Body::Seen(_)));
+        self.seen_due = (waits && any).then_some(due);
+        waits
     }
 
     /// Sends the batch, or first asks for it after a restart.
