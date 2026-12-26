@@ -1126,6 +1126,12 @@ impl Engine {
         self.states.iter().flat_map(State::stored_blobs).collect()
     }
 
+    /// Also those whose place another upload has taken: they go with an `Evict` a week later.
+    pub(super) fn needed_blobs(&self) -> BTreeSet<Id> {
+        let surplus = self.states.iter().flat_map(State::surplus_blobs);
+        self.stored_blobs().into_iter().chain(surplus).collect()
+    }
+
     /// The scope and the message of a file on the server.
     pub(super) fn files_named(&self, blobs: &BTreeSet<Id>) -> Vec<Merged> {
         let mut found = Vec::new();

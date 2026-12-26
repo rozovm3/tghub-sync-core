@@ -1030,8 +1030,16 @@ fn the_week_of_a_file_begins_when_it_is_erased() {
 /// The same if this device was off then and learns of it from a snapshot.
 #[test]
 fn a_file_erased_while_this_device_was_off() {
-    a_file_only_the_server_has(|world, [a, b, c], _| {
-        write_only(world, c, erase_messages(vec![], Some(1)));
+    let nearby: fn(&mut World, usize, &Version) =
+        |world, c, _| write_only(world, c, erase_messages(vec![], Some(1)));
+    for before in [nearby, replace] {
+        a_file_erased_while_off(before);
+    }
+}
+
+fn a_file_erased_while_off(before: impl Fn(&mut World, usize, &Version)) {
+    a_file_only_the_server_has(|world, [a, b, c], version| {
+        before(world, c, version);
         world.pass(4 * DAY);
         world.phones[a].online = false;
         world.pass(HOUR);
@@ -1049,12 +1057,14 @@ fn a_file_erased_while_this_device_was_off() {
     });
 }
 
+fn replace(world: &mut World, who: usize, version: &Version) {
+    let target = Target::Version(version.key());
+    let file = File { target, blob: [8; 16], size: 20, content: [8; 32] };
+    write_only(world, who, Body::File(file));
+}
+
 /// And if another upload has taken its place.
 #[test]
 fn a_file_that_was_replaced() {
-    a_file_only_the_server_has(|world, [.., c], version| {
-        let target = Target::Version(version.key());
-        let file = File { target, blob: [8; 16], size: 20, content: [8; 32] };
-        write_only(world, c, Body::File(file));
-    });
+    a_file_only_the_server_has(|world, [.., c], version| replace(world, c, version));
 }

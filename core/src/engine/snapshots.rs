@@ -420,7 +420,7 @@ impl Engine {
             logs.extend(own.map(|own| (self.id(), own)));
         }
         let whole = proved.is_empty();
-        let stored = self.stored_blobs();
+        let needed = self.needed_blobs();
         let (by, for_now) = (self.cut_short(), self.must_rebuild());
         let old = core::mem::take(&mut self.states);
         self.follow_chain(now / 1000);
@@ -449,7 +449,7 @@ impl Engine {
             false => self.join_states(now, old, for_now),
         }
         // Others may have erased some of them.
-        let erased: Vec<_> = stored.difference(&self.stored_blobs()).map(|blob| (*blob, true)).collect();
+        let erased: Vec<_> = needed.difference(&self.needed_blobs()).map(|blob| (*blob, true)).collect();
         self.keep_blobs(now, erased);
         self.told.warnings.retain(|warning| !matches!(warning, Warning::NoSnapshot(_)));
     }

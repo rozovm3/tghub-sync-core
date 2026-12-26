@@ -534,10 +534,8 @@ impl Engine {
         self.meta.tidy &= self.sees_all();
         // With what does not count it is not known which files are needed.
         if self.meta.tidy && !self.must_rebuild() && self.meta.distrust.is_empty() {
-            let mut blobs = self.stored_blobs();
+            let mut blobs = self.needed_blobs();
             blobs.extend(self.uploads.keys().chain(self.kept.keys()));
-            // These go with an `Evict` a week after another upload has taken their place.
-            blobs.extend(self.states.iter().flat_map(State::surplus_blobs));
             if blobs.len() <= MAX_KEPT {
                 let keep = Keep { read: self.read_so_far(), blobs: blobs.into_iter().collect() };
                 return Some((Job::Keep, Ask::Call(Call::Keep(keep))));
