@@ -147,9 +147,13 @@ impl Engine {
         [hidden, erased]
     }
 
-    /// Takes note of a change of the state: an erasure has come, or, if it is not `there`, has gone.
-    pub(super) fn note_erased(&mut self, now: u64, scope: Scope, slot: &Slot, there: bool) {
+    /// Takes note of a change of the state: an erasure has come or has gone.
+    pub(super) fn note_erased(&mut self, now: u64, scope: Scope, slot: &Slot) {
         let state = &self.states[scope as usize];
+        let there = match slot {
+            Slot::DeadMedia(key) => state.media_erased(key).is_some(),
+            slot => !state.stored(slot).is_empty(),
+        };
         let until = state.until(slot);
         if let Some((message, until)) = state.erased_with(slot) {
             // Only now is it known that this erasure includes it. So it is kept for as long as if it had come now.
@@ -170,6 +174,13 @@ impl Engine {
         let hides = stays(until);
         let gone: Vec<_> = self.still_kept(scope, slot).filter(|(.., kept)| !stays(*kept)).cloned().collect();
         gone.iter().for_each(|key| self.unhide(key));
+        if let Slot::DeadMedia(message) = slot {
+            // A version has changed or gone, and with it less is erased than was told. What still is follows.
+            let more = gone.iter().filter(|(.., kept)| !self.states[scope as usize].has_erased(slot, *kept));
+            let more = more.map(|(.., kept)| erased_media(message.peer, [message.within()].into(), *kept));
+            let more: Vec<_> = more.map(|body| Event::Returned(Merged { scope, body })).collect();
+            self.out.events.extend(more);
+        }
         let key = (scope, slot.clone(), until);
         if hides && !self.hidden.contains_key(&key) {
             self.hide(key, now);
@@ -186,8 +197,7 @@ impl Engine {
         for scope in Scope::ALL {
             let touched = self.states[scope as usize].take_touched();
             for slot in &touched {
-                let there = !self.states[scope as usize].stored(slot).is_empty();
-                self.note_erased(now, scope, slot, there);
+                self.note_erased(now, scope, slot);
             }
             self.states[scope as usize].touch(touched);
         }
@@ -268,7 +278,8 @@ impl Engine {
         let gone: Vec<Lost> = what.collect();
 
         // Those were deleted for good long ago.
-        let before = old.slots().filter(is_erasure).map(|slot| (scope, slot.clone(), old.until(&slot)));
+        let before = old.slots().filter(is_erasure).chain(old.erased_by_kinds());
+        let before = before.map(|slot| (scope, slot.clone(), old.until(&slot)));
         let before = before.filter(|key| !self.hidden.contains_key(key));
         self.erased_here.extend(before.map(|(scope, slot, until)| ((scope, slot), until)));
         let hidden = self.hidden.keys().filter(|(s, ..)| *s == scope).map(|(_, slot, until)| (slot, *until));
@@ -288,6 +299,11 @@ impl Engine {
         let back = erasures(back.iter().copied()).into_iter().map(|body| Event::Returned(Merged { scope, body }));
         let events: Vec<Event> = back.chain(gone).collect();
         self.out.events.extend(events);
+        // `Returned` has told that, so [`Engine::note_erased`] is not to tell it again.
+        let new = &self.states[scope as usize];
+        let media = self.hidden.keys().filter(|(s, slot, _)| *s == scope && matches!(slot, Slot::DeadMedia(_)));
+        let told: Vec<_> = media.filter(|(_, slot, until)| !new.has_erased(slot, *until)).cloned().collect();
+        told.iter().for_each(|key| self.unhide(key));
     }
 }
 

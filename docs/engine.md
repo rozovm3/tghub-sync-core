@@ -221,8 +221,10 @@ versions in `EraseVersions`; and an erased message does not come back, even if a
 when it was erased: `until` is now, in seconds, by the same clock as `captured`. For `ids` the engine takes no later
 time than its own. Of the messages in `ids` it erases the media of what was saved **not later than that** (`captured <=
 until`, of each version and of the copy); what is saved later keeps its media. `kinds` has nothing to do with `ids`:
-with `kinds`, `until` also covers media of these kinds in the whole chat. Without `until` all media of the messages in
-`ids` is erased, also what is saved later. So was everything erased before there were times, and it stays so.
+with `kinds`, `until` also covers media of these kinds in the whole chat. If a version has such media, that takes with
+it all media of its message that was saved no later than that version, of whatever kind; if the copy has, all that was
+saved by `until`. Without `until` all media of the messages in `ids` is erased, also what is saved later. So was
+everything erased before there were times, and it stays so.
 
 - Pass the whole list in one record: the engine cuts it, and every piece keeps `until`.
 - If the time of something in `ids` is still to come, because some clock was ahead, the engine erases all media of that
@@ -283,6 +285,9 @@ The engine does not say that there was another, nor does it keep that. So before
 - Media of one message may have been erased several times, each time up to another `until`. Each comes as `Erased`, and as
   `Merged` a week later, by itself. `Returned` gives back all that is hidden up to its `until`; if an earlier erasure
   still counts, `Erased` or `Merged` with that `until` follows in the same output.
+- `Returned` with `EraseMedia` may come without any device being disconnected. Media of a kind that was erased in the whole
+  chat goes by the versions of a message: if such a version is erased itself, or turns out to have been saved earlier, less
+  is erased than was told. What still is follows in the same output, so handle the events in their order.
 - What the user erases on this very device is deleted at once: do so when you pass the record. `Merged` comes for it
   directly, also for what other devices had erased there before.
 - **Do not promise more than that.** On this device it is gone at once. On the others it disappears as soon as they are

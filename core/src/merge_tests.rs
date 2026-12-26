@@ -1131,6 +1131,10 @@ fn a_state_is_saved_piece_by_piece() {
             };
             let changed = &shown(&before) ^ &shown(&state);
             assert!(changed.into_iter().all(|key| touched.contains(&Slot::Item(key))));
+            let versions = before.versions.keys().chain(state.versions.keys()).map(|key| key.message);
+            for message in versions.filter(|key| before.media_erased(key) != state.media_erased(key)) {
+                assert!(touched.contains(&Slot::DeadMedia(message)));
+            }
             for slot in touched {
                 let entries = state.stored(&slot);
                 if entries.is_empty() {

@@ -1526,11 +1526,14 @@ fn what_a_start_hands_out() {
 }
 
 /// Versions with a photo of a few messages, and erasures of their media at different times.
-fn erase_or_save_media(world: &mut World, others: &[usize]) {
+fn erase_or_save_media(world: &mut World, others: &[usize], versions: bool) {
     let who = others[world.dice(others.len() as u64) as usize];
     let (id, now) = (world.dice(4) as u32 + 1, seconds(world));
     if world.dice(2) == 0 {
-        let version = picture(id, world.dice(4) as u32, now);
+        let mut version = picture(id, world.dice(4) as u32, now);
+        if version.date == 3 {
+            version.media.as_mut().unwrap().kind = MediaKind::Video;
+        }
         let target = Target::Version(version.key());
         world.record(who, Scope::Main, Body::Version(version));
         let size = 20 + world.dice(3) as usize;
@@ -1538,8 +1541,17 @@ fn erase_or_save_media(world: &mut World, others: &[usize]) {
         return;
     }
     let until = [None, Some(now - 3600), Some(now + 900), Some(now), Some(now), Some(now)][world.dice(6) as usize];
-    let ids = if world.dice(4) == 0 { (1..5).map(at).collect() } else { vec![at(id)] };
-    world.record(who, Scope::Main, Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds: vec![], until }));
+    let (ids, kinds) = match world.dice(8) {
+        0 | 1 => ((1..5).map(at).collect(), vec![]),
+        2 if until.is_some() => (vec![], vec![MediaKind::Photo]),
+        3 if until.is_some() => (vec![at(id)], vec![MediaKind::Video]),
+        _ => (vec![at(id)], vec![]),
+    };
+    world.record(who, Scope::Main, Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds, until }));
+    if versions && world.dice(6) == 0 {
+        let versions = EraseVersions { peer: PEER, keys: vec![], until: Some(now - 7200) };
+        world.record(who, Scope::Main, Body::EraseVersions(versions));
+    }
 }
 
 /// Anything, on any of three devices, with trouble all the time. In some stories one of them is stolen, but
@@ -1574,7 +1586,7 @@ fn chaos(seed: u64, steps: usize, page: usize, media_erased: bool) {
             world.must(who, Command::Revoke(revoke));
         }
         if media_erased && world.dice(3) == 0 {
-            erase_or_save_media(&mut world, &others);
+            erase_or_save_media(&mut world, &others, stolen_at == steps);
         }
         let who = world.dice(others.len() as u64) as usize;
         let id = world.dice(60) as u32 + 1;

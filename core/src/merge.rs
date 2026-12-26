@@ -563,6 +563,9 @@ impl State {
                     }
                 }
                 if let Some(until) = erase.until.filter(|_| !erase.kinds.is_empty()) {
+                    let versions = self.versions.range(Self::versions_in(erase.peer));
+                    let messages: BTreeSet<MsgKey> = versions.map(|(key, _)| key.message).collect();
+                    let before: Vec<_> = messages.into_iter().map(|key| (key, self.media_erased(&key))).collect();
                     for kind in erase.kinds {
                         if raise(&mut self.media_erased_until, (erase.peer, kind), until) {
                             self.touched.insert(Slot::MediaErasedUntil(Kinded { peer: erase.peer, kind }));
@@ -571,6 +574,7 @@ impl State {
                     for key in self.keys_of(erase.peer) {
                         self.settle(key);
                     }
+                    before.into_iter().for_each(|(key, before)| self.media_changed(key, before));
                 }
             }
             Body::OwnClear(clear) => {
@@ -684,6 +688,7 @@ impl State {
         if self.dead.contains(&key.message) || self.dead_versions.contains(&key) {
             return;
         }
+        let before = self.media_erased(&key.message);
         let known = self.versions.remove(&key);
         let joined = match known.clone() {
             None => version,
@@ -709,6 +714,25 @@ impl State {
             self.versions.insert(key, joined);
             self.drop_erased(Target::Version(key));
         }
+        self.media_changed(key.message, before);
+    }
+
+    /// `before`: what [`State::media_erased`] said. A version may have changed that.
+    fn media_changed(&mut self, message: MsgKey, before: Option<u32>) {
+        let now = self.media_erased(&message);
+        if now != before {
+            self.touched.insert(Slot::DeadMedia(message));
+        }
+        if now < before {
+            // What is not erased any more is to be told again.
+            let files = self.targets_of(message).into_iter().filter(|target| self.files.contains_key(target));
+            self.touched.extend(files.map(Slot::Files).collect::<Vec<_>>());
+        }
+    }
+
+    fn versions_in(peer: Peer) -> core::ops::RangeInclusive<VersionKey> {
+        let (first, last) = Self::messages_of(peer).into_inner();
+        *Self::versions_of(first).start()..=*Self::versions_of(last).end()
     }
 
     fn versions_of(message: MsgKey) -> core::ops::RangeInclusive<VersionKey> {
@@ -741,8 +765,8 @@ impl State {
         versions.chain([Target::Copy(message)]).collect()
     }
 
-    /// Whether the file is erased as media of its message. Not before it is known when what it belongs to was saved:
-    /// until then nobody is shown the file either.
+    /// Whether the file is erased for ever as media of its message. Not before it is known when what it belongs to was
+    /// saved: until then nobody is shown the file either.
     fn is_file_erased(&self, target: &Target) -> bool {
         let captured = self.captured(target).unwrap_or(ALWAYS);
         self.dead_media.get(target.message()).is_some_and(|until| captured <= *until)
@@ -762,6 +786,7 @@ impl State {
     }
 
     fn kill(&mut self, key: MsgKey) {
+        let before = self.media_erased(&key);
         if self.dead.insert(key) {
             self.touched.insert(Slot::Dead(key));
             if self.items.remove(&key).is_some() {
@@ -780,10 +805,12 @@ impl State {
                 self.dead_versions.remove(&version);
                 self.touched.insert(Slot::DeadVersion(version));
             }
+            self.media_changed(key, before);
         }
     }
 
     fn kill_version(&mut self, key: VersionKey) {
+        let before = self.media_erased(&key.message);
         if self.versions.remove(&key).is_some() {
             self.touched.insert(Slot::Version(key));
         }
@@ -791,6 +818,7 @@ impl State {
         if !self.dead.contains(&key.message) && self.dead_versions.insert(key) {
             self.touched.insert(Slot::DeadVersion(key));
         }
+        self.media_changed(key.message, before);
     }
 
     fn messages_of(peer: Peer) -> core::ops::RangeInclusive<MsgKey> {
@@ -1029,7 +1057,7 @@ impl State {
             Slot::Files(target) => {
                 let message = target.message();
                 let version = matches!(target, Target::Version(key) if self.dead_versions.contains(key));
-                let erased = version || self.dead.contains(message) || self.is_file_erased(target);
+                let erased = version || self.dead.contains(message) || self.has_erased_file(target);
                 self.file_of(target).is_none() && !erased
             }
             _ => false,
@@ -1114,7 +1142,35 @@ impl State {
 
     /// Up to when media of this message is erased, by the time it was saved; [`u32::MAX`]: all of it.
     pub fn media_erased(&self, key: &MsgKey) -> Option<u32> {
-        self.dead_media.get(key).copied()
+        self.dead_media.get(key).copied().max(self.erased_by_kind(key))
+    }
+
+    /// The same because of its versions, if their kind of media is erased in the whole chat: up to the last of these.
+    /// That follows from the versions there are, and a version may be erased before others hear of it. So it is not
+    /// remembered: then the devices would differ.
+    fn erased_by_kind(&self, message: &MsgKey) -> Option<u32> {
+        if self.media_erased_until.is_empty() {
+            return None;
+        }
+        let erased = |version: &&Version| {
+            let kind = version.media.as_ref().map(|media| (message.peer, media.kind));
+            let until = kind.and_then(|kind| self.media_erased_until.get(&kind));
+            reaches(until, version.captured, message.date)
+        };
+        self.versions(*message).filter(erased).map(|version| version.captured).max()
+    }
+
+    /// The messages of which [`State::media_erased`] says more than their own slot holds.
+    pub(crate) fn erased_by_kinds(&self) -> impl Iterator<Item = Slot> {
+        let messages: BTreeSet<MsgKey> = self.versions.keys().map(|key| key.message).collect();
+        let more = |key: &MsgKey| self.erased_by_kind(key) > self.dead_media.get(key).copied();
+        messages.into_iter().filter(more).map(Slot::DeadMedia)
+    }
+
+    /// Whether the file is not to be shown, for ever or only as long as the versions are as they are.
+    fn has_erased_file(&self, target: &Target) -> bool {
+        let until = self.media_erased(target.message());
+        until.is_some_and(|until| self.captured(target).unwrap_or(ALWAYS) <= until)
     }
 
     /// The same if this copy or version has media and that was saved by then. Not if all of it is erased, whenever it
@@ -1154,13 +1210,9 @@ impl State {
     pub fn file_of(&self, target: &Target) -> Option<(&File, bool)> {
         let present = match target {
             Target::Copy(key) => self.item(key).is_some(),
-            Target::Version(key) => self.versions.get(key).is_some_and(|version| {
-                let kind = version.media.as_ref().map(|media| media.kind);
-                let until = kind.and_then(|kind| self.media_erased_until.get(&(key.message.peer, kind)));
-                !reaches(until, version.captured, key.message.date)
-            }),
+            Target::Version(key) => self.versions.contains_key(key),
         };
-        let uploads = present.then(|| self.files.get(target)).flatten()?;
+        let uploads = (present && !self.has_erased_file(target)).then(|| self.files.get(target)).flatten()?;
         let stored = |file: &File| !self.evicted.contains(&file.blob);
         let best = uploads.values().max_by_key(|file| (stored(file), file.size, Reverse(file.blob)))?;
         Some((best, stored(best)))

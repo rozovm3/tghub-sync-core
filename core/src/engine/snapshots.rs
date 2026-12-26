@@ -538,7 +538,7 @@ impl Engine {
             self.tell_gone(scope, &old, left_out, by);
             let new = &mut self.states[scope as usize];
             // Every slot counts as changed: what has not come back is to be deleted from what is saved.
-            new.touch(old.all_slots().collect());
+            new.touch(old.all_slots().chain(old.erased_by_kinds()).collect());
             new.touch(old.take_touched());
         }
         // Files may have been deleted for what does not count, and others are not needed without it.

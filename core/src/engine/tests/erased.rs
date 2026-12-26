@@ -371,6 +371,153 @@ fn media_erased_by_a_clock_that_was_ahead() {
     }
 }
 
+/// All media of a kind in a chat, also of versions. What was saved later stays, and so does media of another kind.
+#[test]
+fn a_kind_of_media_erased_in_the_whole_chat() {
+    let mut world = World::new();
+    let a = world.first();
+    let b = world.connect(a);
+    let now = seconds(&world);
+    let old = save(&mut world, a, 1, now);
+    let mut video = picture(2, 1, now);
+    video.media.as_mut().unwrap().kind = MediaKind::Video;
+    let other = Target::Version(video.key());
+    world.record(a, Scope::Main, Body::Version(video));
+    world.upload(a, other.clone(), vec![5; 10], false);
+    world.settle();
+    world.pass(HOUR);
+    let until = Some(seconds(&world));
+    let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
+    world.must(a, Command::Record(Merged { scope: Scope::Main, body: Body::EraseMedia(erase) }));
+    world.pass(HOUR);
+    let later = seconds(&world);
+    let new = save(&mut world, a, 2, later);
+    world.settle();
+    let all = |world: &World, who| [&old, &other, &new].map(|target| media(world, who, target));
+    assert_eq!(all(&world, a), [GONE, SHOWN, SHOWN]);
+    assert_eq!(all(&world, b), [KEPT, SHOWN, SHOWN]);
+    assert_eq!(world.phones[b].view.shown.versions.len(), 3);
+    world.check(&[a, b]);
+    for who in [a, b] {
+        world.restart(who);
+    }
+    world.pass(8 * DAY);
+    assert_eq!(all(&world, b), [GONE, SHOWN, SHOWN]);
+    world.check(&[a, b]);
+}
+
+/// By its kind media is erased because of a version. If that version is erased too, or was saved earlier than was known,
+/// less is erased, and every device hears of it.
+#[test]
+fn less_is_erased_than_was_told() {
+    for earlier in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let (b, c) = (world.connect(a), world.connect(a));
+        let now = seconds(&world);
+        if earlier {
+            // It has saved the photo first, and is off until later.
+            world.phones[c].online = false;
+            world.record(c, Scope::Main, Body::Version(picture(1, 2, now - 60)));
+        }
+        let mut video = picture(1, 1, now);
+        video.media.as_mut().unwrap().kind = MediaKind::Video;
+        let first = Target::Version(video.key());
+        world.record(a, Scope::Main, Body::Version(video));
+        world.upload(a, first.clone(), vec![5; 10], false);
+        let photo = save(&mut world, a, 2, now + 60);
+        world.settle();
+        world.pass(HOUR);
+        let until = Some(seconds(&world));
+        let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
+        world.record(a, Scope::Main, Body::EraseMedia(erase));
+        world.settle();
+        // Of one message all that was saved by then is erased.
+        assert_eq!([&first, &photo].map(|target| media(&world, b, target)), [KEPT, KEPT]);
+        if earlier {
+            world.phones[c].online = true;
+            world.must(c, Command::Listen(true));
+        } else {
+            let keys = vec![picture(1, 2, now).key()];
+            world.record(c, Scope::Main, Body::EraseVersions(EraseVersions { peer: PEER, keys, until: None }));
+        }
+        world.settle();
+        assert_eq!([a, b, c].map(|who| media(&world, who, &first)), [SHOWN; 3]);
+        assert!([a, b, c].iter().all(|who| !media(&world, *who, &photo).0));
+        world.pass(8 * DAY);
+        assert_eq!([a, b, c].map(|who| media(&world, who, &photo)), [GONE; 3]);
+        world.check(&[a, b, c]);
+    }
+}
+
+/// The device that has erased a kind of media is disconnected, as of before that.
+#[test]
+fn a_kind_erased_by_a_device_that_is_removed() {
+    for off in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let (b, c) = (world.connect(a), world.connect(a));
+        world.pass(26 * HOUR);
+        let now = seconds(&world);
+        let photo = save(&mut world, a, 1, now);
+        world.settle();
+        world.pass(HOUR);
+        let since = Some(world.now);
+        world.pass(HOUR);
+        if off {
+            world.phones[b].online = false;
+        }
+        let until = Some(seconds(&world));
+        let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
+        world.record(c, Scope::Main, Body::EraseMedia(erase));
+        world.settle();
+        assert_eq!(media(&world, a, &photo), KEPT);
+        world.pass(DAY);
+        let device = world.phones[c].engine.id();
+        world.must(a, Command::Revoke(Revoke { device, ended: false, since }));
+        world.phones[b].online = true;
+        world.must(b, Command::Listen(true));
+        world.settle();
+        assert_eq!([a, b].map(|who| media(&world, who, &photo)), [SHOWN; 2]);
+        let returned = |event: &&Event| matches!(event, Event::Returned(_));
+        assert_eq!(world.phones[a].events.iter().filter(returned).count(), 1);
+        world.pass(8 * DAY);
+        world.check(&[a, b]);
+    }
+}
+
+/// What has been deleted for good is not kept for another week when a state is made anew.
+#[test]
+fn a_kind_deleted_for_good_long_ago() {
+    let mut world = World::new();
+    let a = world.first();
+    let (b, c) = (world.connect(a), world.connect(a));
+    let now = seconds(&world);
+    let photo = save(&mut world, a, 1, now);
+    world.settle();
+    world.pass(HOUR);
+    let until = Some(seconds(&world));
+    let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
+    world.record(a, Scope::Main, Body::EraseMedia(erase));
+    world.settle();
+    assert_eq!(media(&world, b, &photo), KEPT);
+    world.pass(8 * DAY);
+    assert_eq!(media(&world, b, &photo), GONE);
+    let since = Some(world.now);
+    world.pass(HOUR);
+    world.copy(c, 7, "words");
+    world.settle();
+    world.pass(HOUR);
+    let device = world.phones[c].engine.id();
+    world.must(a, Command::Revoke(Revoke { device, ended: false, since }));
+    world.settle();
+    for who in [a, b] {
+        assert!(!world.phones[who].view.shown.copies.contains_key(&(Scope::Main, key(7))));
+        assert!(world.phones[who].engine.hidden.is_empty());
+    }
+    world.check(&[a, b]);
+}
+
 /// A long list goes in pieces, each with the time.
 #[test]
 fn media_of_many_messages() {

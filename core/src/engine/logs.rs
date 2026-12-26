@@ -1006,7 +1006,7 @@ impl Engine {
         let touched = self.states[scope as usize].take_touched();
         for slot in &touched {
             let entries = self.states[scope as usize].stored(slot);
-            self.note_erased(now, scope, slot, !entries.is_empty());
+            self.note_erased(now, scope, slot);
             let key = row(STATE, &[&[scope as u8], &encoded(slot)]);
             match entries.is_empty() {
                 true => self.delete(key, Class::Plain),
@@ -1044,7 +1044,7 @@ impl Engine {
                     let erased = if kept { &mut hidden } else { &mut erased };
                     erased.extend(bodies.next().map(|_| (slot, ALWAYS)));
                 }
-                Slot::DeadMedia(key) => media.extend(bodies.next().map(|_| *key)),
+                Slot::DeadMedia(key) => media.extend([*key]),
                 Slot::Item(key) => match (bodies.next(), state.item(key)) {
                     (Some(body), Some(_)) => events.push(merged(body)),
                     (Some(_), None) => events.push(Event::Hidden(*key)),
