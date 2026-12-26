@@ -483,6 +483,36 @@ fn simultaneous_changes_settle_on_the_more_private() {
 }
 
 #[test]
+fn which_media_is_not_saved() {
+    let keys = [
+        Saving::MediaSkipPrivate,
+        Saving::MediaSkipPrivateGroups,
+        Saving::MediaSkipPublicGroups,
+        Saving::MediaSkipPrivateChannels,
+        Saving::MediaSkipPublicChannels,
+    ];
+    for (code, key) in (24..).zip(keys) {
+        assert_eq!(key as u32, code);
+        let change = |by, value, later| {
+            let change = State::default().change(id(by), SettingKey::Saving(key), value, NOW * 1000 + later);
+            Body::Change(change)
+        };
+        // All six kinds, none, and a kind that is yet to come.
+        for value in [63, 0, 64 | 1, u32::MAX] {
+            let body = change(1, Value::Number(value), 0);
+            assert_eq!(decode(USER, &encode(USER, &body)), Ok(body));
+        }
+        let text = change(1, Value::Text("63".into()), 0);
+        assert_eq!(decode(USER, &encode(USER, &text)), Err(RecordError::Malformed));
+        // The later one wins, whether it saves more or less.
+        for (first, last) in [(63, 5), (5, 63), (1, 0)] {
+            let records = [(1, change(1, Value::Number(first), 0)), (2, change(2, Value::Number(last), 1))];
+            assert_eq!(all_orders(&records).setting(&SettingKey::Saving(key)), Some(&Value::Number(last)));
+        }
+    }
+}
+
+#[test]
 fn the_more_private_value() {
     let exception = |item| SettingKey::Exception(ChatException { peer: PEER, item });
     let winner = |key: SettingKey, values: &[u32]| {

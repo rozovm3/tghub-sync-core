@@ -744,12 +744,49 @@ fn records_nobody_knows_yet() {
         world.copy(a, id, "words");
     }
     world.settle();
+    // Whoever does not understand them writes snapshots all the same, so the server need not keep the logs for ever.
+    assert_ne!(world.server.snapshots[0].device, id);
     let covers: Vec<Position> = world.server.snapshots[0].covers.clone();
     for Position { device, seq } in covers {
         world.server.logs.get_mut(&device).unwrap().envelopes.retain(|number, _| *number > seq);
     }
     let d = world.connect(a);
     assert!(world.phones[d].engine.states[0].has_unknown());
+}
+
+/// A setting this version did not know before its update.
+#[test]
+fn an_update_reads_what_was_kept() {
+    let mut world = World::new();
+    let a = world.first();
+    let b = world.connect(a);
+    world.settle();
+    let key = SettingKey::Saving(Saving::MediaSkipPrivate);
+    let author = device(&world, a);
+    let stamp = world.now;
+    let change = State::default().change(author, key.clone(), Value::Number(63), stamp);
+    // As the version before had left it.
+    let later = [&[0x82][..], &encoded(&USER), &[0x82, 0x18, 200, 0x80]].concat();
+    for (record, left) in [(encode(USER, &Body::Change(change)), false), (later, true)] {
+        let engine = &mut world.phones[b].engine;
+        engine.states[0].keep(author, record);
+        engine.meta.understands = UNDERSTANDS;
+        world.must(b, Command::Tick(()));
+        assert_eq!(world.phones[b].view.settings.contains_key(&key), left);
+        world.phones[b].engine.meta.understands = 1;
+        let meta = encoded(&world.phones[b].engine.meta);
+        world.phones[b].rows.insert(vec![b'm'], meta);
+        world.phones[b].events.clear();
+        world.restart(b);
+        world.settle();
+        assert_eq!(world.phones[b].view.settings[&key], Value::Number(63));
+        let engine = &world.phones[b].engine;
+        assert!(engine.states[0].has_unknown() == left && engine.meta.understands == UNDERSTANDS);
+        // Only what the update has not helped with is a reason for another one.
+        let warnings: &[_] = if left { &[Warning::NotUnderstood(author)] } else { &[] };
+        assert_eq!(world.warnings(b), warnings);
+        world.check_rows(b);
+    }
 }
 
 /// Its snapshot from before is the only one without what does not count: that one is good, whatever it announces later.

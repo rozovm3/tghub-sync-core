@@ -377,6 +377,7 @@ impl Engine {
         if self.me.is_some() && self.meta.understands < UNDERSTANDS {
             self.states.iter_mut().for_each(|state| state.reread(self.user, now / 1000));
             self.meta.understands = UNDERSTANDS;
+            self.warn_not_understood();
         }
         self.command(&mut at, command)?;
         self.upload_anew(&mut at);

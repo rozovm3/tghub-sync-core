@@ -12,8 +12,8 @@ use crate::chain::{Chain, Hash, Id, LogHead, Session};
 use crate::codec::{Codec, structure};
 use crate::envelope::Log;
 use crate::keys::Scope;
-use crate::merge::{ALWAYS, Entry, Slot};
-use crate::record::{Announcement, Body, File, Held, Reached, Stamp, Target};
+use crate::merge::{ALWAYS, Entry, Slot, State};
+use crate::record::{Announcement, Body, File, Held, Reached, Stamp, Target, UNDERSTANDS};
 
 pub(super) const IDENTITY: u8 = b'i';
 pub(super) const META: u8 = b'm';
@@ -428,12 +428,19 @@ impl Engine {
         engine
     }
 
+    pub(super) fn warn_not_understood(&mut self) {
+        for device in self.states.iter().flat_map(State::not_understood).collect::<Vec<_>>() {
+            self.warn(Warning::NotUnderstood(device));
+        }
+    }
+
     /// What the client has been told before, or was to be, and still holds. The rest comes when it is met again.
     fn tell_again(&mut self) {
         self.devices_changed = self.chain.is_some();
         self.out.events.extend(self.meta.stop.clone().map(Event::Stopped));
-        for device in self.states.iter().flat_map(|state| state.not_understood()).collect::<Vec<_>>() {
-            self.warn(Warning::NotUnderstood(device));
+        // After an update they are read once more first.
+        if self.meta.understands >= UNDERSTANDS {
+            self.warn_not_understood();
         }
         for device in self.holes().map(|hole| hole.device).collect::<Vec<_>>() {
             self.warn(Warning::Unreadable(device));

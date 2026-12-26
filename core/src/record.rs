@@ -15,7 +15,7 @@ use crate::crypto::{hkdf_sha256, sha256};
 const VERSION: u64 = 1;
 /// What records this version of the core understands; it grows with every new kind or value. Before writing something
 /// new, look whether every device's [`Report`] says it is understood there.
-pub const UNDERSTANDS: u32 = 1;
+pub const UNDERSTANDS: u32 = 2;
 /// Longest record that removes something and is still accepted when the space on the server is used up. Split longer
 /// lists.
 pub const MAX_REMOVAL: usize = 3 * 1024;
@@ -349,6 +349,11 @@ code! {
         EditedMark = 20,
         /// Days; 0: for ever.
         KeepPrivate = 21, KeepGroups = 22, KeepChannels = 23,
+        /// One bit for each kind of media that is **not** saved: 1 photos, 2 videos, 4 voice and round video messages,
+        /// 8 GIFs, 16 music, 32 other files. Leave bits you do not know as they are. Of no account where `Media` or the
+        /// switch of that kind of chat is off.
+        MediaSkipPrivate = 24, MediaSkipPrivateGroups = 25, MediaSkipPublicGroups = 26, MediaSkipPrivateChannels = 27,
+        MediaSkipPublicChannels = 28,
     }
 }
 
@@ -399,6 +404,16 @@ impl SettingKey {
             (_, Value::Text(_)) => false,
             (Self::Saving(Saving::DeletedMark | Saving::EditedMark), _) => false,
             (Self::Saving(Saving::KeepPrivate | Saving::KeepGroups | Saving::KeepChannels), _) => true,
+            (
+                Self::Saving(
+                    Saving::MediaSkipPrivate
+                    | Saving::MediaSkipPrivateGroups
+                    | Saving::MediaSkipPublicGroups
+                    | Saving::MediaSkipPrivateChannels
+                    | Saving::MediaSkipPublicChannels,
+                ),
+                _,
+            ) => true,
             (Self::Server(_), _) => true,
             (Self::Exception(_) | Self::Ghost(Ghost::Silent), Value::Number(number)) => *number <= 2,
             (_, Value::Number(number)) => *number <= 1,

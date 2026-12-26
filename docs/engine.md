@@ -494,7 +494,7 @@ A `Warning` is to be shown and changes nothing. It may come again after a restar
 | `Denied` | the administrator has closed the access |
 | `InviteGone` | ask the administrator for another invitation and pass it with `Create`; nothing saved is lost |
 | `Withheld`, `Silent` | the server keeps back records of a device, or nothing has been heard of it for 14 days |
-| `NotUnderstood` | update TGHub on this device |
+| `NotUnderstood` | update TGHub on this device; what it has kept is read then, and comes as `Merged` |
 | `NotRemoved` | the device is still connected: try again. The engine goes on trying if the server holds something back |
 | `StillCounts` | what the device wrote since the moment named could not be taken back: check the settings and the last erasures by hand. The engine goes on trying if only the server has refused it. It also comes when the state could not be made anew for three days or more, because the server had nothing to make it from: then what there is stays |
 | `Unreadable` | some records of this device cannot be read here, others can perhaps. Until this device has got them from another one's snapshot it writes none itself. If nobody can read them, disconnect the device that wrote them with `since` |
@@ -570,5 +570,10 @@ by that one: if it gives it something wrong, only the new one stops.
   version, not only its media.
 - A device with a core from before there were times takes every `EraseMedia` with `ids` for one without a time, and so
   does whoever starts from its snapshot. Update all devices.
+- What a newer core writes and an older one does not know, such as a setting added later, the older one keeps, passes on
+  in its own snapshots, and reads after its update. Until then `Cleanup` does nothing there. But it cannot open a snapshot
+  that a **newer** core has made of the same: if it has to begin from one, because it is new, was off for long, or a device
+  was disconnected with `since`, it stays where it is (`NoSnapshot`) until it is updated. As long as it is in use the
+  server deletes no records it has not read. So update all devices before a client uses a new setting.
 - In a build with `panic = "abort"`, such as this workspace's release profile, a bug in the core ends the process
   instead of returning `TGSYNC_BROKEN`.
