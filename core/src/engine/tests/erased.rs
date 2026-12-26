@@ -337,6 +337,40 @@ fn media_saved_by_a_clock_that_was_ahead() {
     world.check(&[a, b]);
 }
 
+/// The clock of the client is far ahead, and the engine knows better: what the user erases is what is there now.
+/// Whoever hears of it later says the same.
+#[test]
+fn media_erased_by_a_clock_that_was_ahead() {
+    for kinds in [vec![], vec![MediaKind::Photo]] {
+        let mut world = World::new();
+        let a = world.first();
+        let b = world.connect(a);
+        let now = seconds(&world);
+        let old = save(&mut world, a, 1, now);
+        world.settle();
+        world.phones[b].online = false;
+        let (now, ahead) = (seconds(&world), seconds(&world) + 40 * 86_400);
+        let erase = EraseMedia { peer: PEER, ids: vec![at(1)], kinds: kinds.clone(), until: Some(ahead) };
+        world.must(a, Command::Record(Merged { scope: Scope::Main, body: Body::EraseMedia(erase) }));
+        world.pass(HOUR);
+        let later = seconds(&world);
+        let new = save(&mut world, a, 2, later);
+        world.pass(HOUR);
+        world.phones[b].online = true;
+        world.must(b, Command::Listen(true));
+        world.settle();
+        for who in [a, b] {
+            assert_eq!(world.state(who, Scope::Main).media_erased(&key(1)), Some(now));
+            assert_eq!([&old, &new].map(|target| media(&world, who, target).0), [false, true]);
+        }
+        // In the whole chat the kind is erased when its time has come.
+        world.pass(41 * DAY);
+        for who in [a, b] {
+            assert_eq!(world.state(who, Scope::Main).file_of(&new).is_some(), kinds.is_empty());
+        }
+    }
+}
+
 /// A long list goes in pieces, each with the time.
 #[test]
 fn media_of_many_messages() {

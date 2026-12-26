@@ -217,12 +217,12 @@ saved by then and not sent yet: use it for "delete everything in this chat". Era
 things to know: `until` alone does not erase versions of a message of which nobody has a copy, so list the keys of such
 versions in `EraseVersions`; and an erased message does not come back, even if another device saves it later.
 
-**Erasing media.** A message whose media is erased stays, and may be edited or deleted later. So say in `EraseMedia` when
-it was erased: `until` is now, in seconds, by the same clock as `captured`. Of the messages in `ids` it erases the media
-of what was saved **not later than that** (`captured <= until`, of each version and of the copy); what is saved later
-keeps its media. `kinds` has nothing to do with `ids`: with `kinds`, `until` also covers media of these kinds in the
-whole chat. Without `until` all media of the messages in `ids` is erased, also what is saved later. So was everything
-erased before there were times, and it stays so.
+**Erasing media.** A message whose media is erased stays, and may be edited or deleted later. So say in `EraseMedia`
+when it was erased: `until` is now, in seconds, by the same clock as `captured`. For `ids` the engine takes no later
+time than its own. Of the messages in `ids` it erases the media of what was saved **not later than that** (`captured <=
+until`, of each version and of the copy); what is saved later keeps its media. `kinds` has nothing to do with `ids`:
+with `kinds`, `until` also covers media of these kinds in the whole chat. Without `until` all media of the messages in
+`ids` is erased, also what is saved later. So was everything erased before there were times, and it stays so.
 
 - Pass the whole list in one record: the engine cuts it, and every piece keeps `until`.
 - If the time of something in `ids` is still to come, because some clock was ahead, the engine erases all media of that
@@ -571,9 +571,9 @@ by that one: if it gives it something wrong, only the new one stops.
 - A device with a core from before there were times takes every `EraseMedia` with `ids` for one without a time, and so
   does whoever starts from its snapshot. Update all devices.
 - What a newer core writes and an older one does not know, such as a setting added later, the older one keeps, passes on
-  in its own snapshots, and reads after its update. Until then `Cleanup` does nothing there. But it cannot open a snapshot
-  that a **newer** core has made of the same: if it has to begin from one, because it is new, was off for long, or a device
-  was disconnected with `since`, it stays where it is (`NoSnapshot`) until it is updated. As long as it is in use the
-  server deletes no records it has not read. So update all devices before a client uses a new setting.
+  in its own snapshots, and reads after its update. Until then `Cleanup` does nothing there, and the setting has no effect.
+- If another device erases media up to a moment far ahead and is never disconnected, the devices may differ until then:
+  each erases at once what was saved before it heard of it. A file that one of them still shows can leave the server
+  after a week.
 - In a build with `panic = "abort"`, such as this workspace's release profile, a bug in the core ends the process
   instead of returning `TGSYNC_BROKEN`.

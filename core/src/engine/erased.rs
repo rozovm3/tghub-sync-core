@@ -68,19 +68,23 @@ fn covers(body: &Body, slot: &Slot, until: u32, at: u64) -> Option<u32> {
 }
 
 impl Engine {
-    /// The user erases what is there now. If media of a message was saved by a clock that is ahead, its time says
-    /// nothing, and all media of that message is meant.
+    /// The user erases what is there now, whatever the clock of the client says. If media of a message was saved by a
+    /// clock that is ahead, its time says nothing, and all media of that message is meant.
     pub(super) fn by_the_clock(&self, now: u64, scope: Scope, body: Body) -> Vec<Body> {
-        let Body::EraseMedia(EraseMedia { peer, ids, kinds, until: until @ Some(_) }) = body else {
+        let Body::EraseMedia(EraseMedia { peer, ids, kinds, until: Some(until) }) = body else {
             return Vec::from([body]);
         };
         let state = &self.states[scope as usize];
         let ahead = |id: &MsgId| state.has_media_ahead(&MsgKey::new(peer, *id), now / 1000);
         let (all, ids): (Vec<_>, Vec<_>) = ids.into_iter().partition(ahead);
         let all = (!all.is_empty()).then(|| erased_media(peer, all, ALWAYS));
-        let rest = !ids.is_empty() || !kinds.is_empty();
-        let rest = rest.then_some(Body::EraseMedia(EraseMedia { peer, ids, kinds, until }));
-        rest.into_iter().chain(all).collect()
+        let of = |ids, kinds, until| Body::EraseMedia(EraseMedia { peer, ids, kinds, until: Some(until) });
+        let time = u32::try_from(now / 1000).unwrap_or(u32::MAX);
+        // Media of the whole chat may have been saved by the same clock: that waits for its time.
+        let (kinds, whole) = if until > time { (Vec::new(), kinds) } else { (kinds, Vec::new()) };
+        let named = (!ids.is_empty() || !kinds.is_empty()).then(|| of(ids, kinds, until.min(time)));
+        let whole = (!whole.is_empty()).then(|| of(Vec::new(), whole, until));
+        named.into_iter().chain(whole).chain(all).collect()
     }
 
     /// Whether what this record brings has been erased by another device and is still kept.
