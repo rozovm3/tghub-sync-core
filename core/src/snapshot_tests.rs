@@ -6,7 +6,7 @@ use crate::keys::Purpose;
 use crate::keys::scope_key;
 use crate::merge::Terms;
 use crate::record::{
-    Body, Content, Copy, EraseMessages, MsgId, MsgKey, Peer, PeerKind, Server, SettingKey, Text, Value,
+    Body, Content, Copy, EraseMessages, MsgId, MsgKey, Peer, PeerKind, Saving, Server, SettingKey, Text, Value,
     decode as read_record, encode, flags,
 };
 use alloc::string::String;
@@ -357,6 +357,22 @@ fn snapshots_between_versions() {
     let pending = read_all(here, &parts).unwrap();
     let read = pending.confirm(&chain, &log, &envelope.header, &announcement).unwrap();
     assert!(read.item(&key(1)).is_some());
+
+    // What the first version did not know goes in as a record, which that version keeps. The rest is as it was.
+    let mut state = State::default();
+    let (new, old) = (SettingKey::Saving(Saving::MediaSkipPrivate), SettingKey::Saving(Saving::Icons));
+    for (key, value) in [(&new, 63), (&old, 1)] {
+        let change = state.change(id(1), key.clone(), Value::Number(value), NOW * 1000);
+        state.apply(id(1), Body::Change(change), NOW);
+    }
+    let (parts, announcement) = write_all(&here, &[], &state);
+    let mut log = Log::new(id(1));
+    let envelope = append(&mut log, &chain, &Body::Snapshot(announcement.clone()));
+    let pending = read_all(here, &parts).unwrap();
+    assert!(pending.state.has_unknown() && pending.state.setting(&new).is_none());
+    assert_eq!(pending.state.setting(&old), Some(&Value::Number(1)));
+    let read = pending.confirm(&chain, &log, &envelope.header, &announcement).unwrap();
+    assert!(!read.has_unknown() && read.setting(&new) == Some(&Value::Number(63)));
 
     let mut parts = Vec::new();
     let mut packer = Packer {

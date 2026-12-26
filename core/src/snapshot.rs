@@ -20,8 +20,8 @@ use crate::codec::{Codec, structure};
 use crate::crypto;
 use crate::envelope::{Header, Log, pad, unpad};
 use crate::keys::{Scope, Secret, snapshot_key};
-use crate::merge::{Entry, State, Terms};
-use crate::record::{AHEAD, Announcement};
+use crate::merge::{Authored, Entry, Kept, State, Terms};
+use crate::record::{AHEAD, Announcement, encode};
 
 const VERSION: u64 = 1;
 /// The last part is padded to a multiple of this.
@@ -170,10 +170,21 @@ pub fn write(
     };
     packer.add(&covered)?;
     for entry in state.entries(terms.copies) {
-        packer.add(&entry)?;
+        packer.add(&for_older(place.user, entry))?;
     }
     packer.flush(true)?;
     Ok(Announcement { blob: place.blob, digest: packer.digest.finish() })
+}
+
+/// A core cannot open a snapshot with an entry it does not know. So what the first one did not know goes in as the
+/// record it was: an older core keeps that, as it would from a log, and this one reads it in [`Pending::confirm`].
+fn for_older(user: u64, entry: Entry) -> Entry {
+    match entry {
+        Entry::Authored(Authored { author, through, body }) if body.understood_since() > 1 => {
+            Entry::Unknown(Kept { author, through, record: encode(user, &body) })
+        }
+        entry => entry,
+    }
 }
 
 /// A snapshot being read, part by part.

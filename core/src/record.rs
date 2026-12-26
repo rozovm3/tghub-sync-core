@@ -13,8 +13,9 @@ use crate::codec::{Codec, code, structure, variants};
 use crate::crypto::{hkdf_sha256, sha256};
 
 const VERSION: u64 = 1;
-/// What records this version of the core understands; it grows with every new kind or value. Before writing something
-/// new, look whether every device's [`Report`] says it is understood there.
+/// What records this version of the core understands; it grows with every new kind or value, and
+/// [`Body::understood_since`] must know of them. Before writing something new, look whether every device's [`Report`]
+/// says it is understood there.
 pub const UNDERSTANDS: u32 = 2;
 /// Longest record that removes something and is still accepted when the space on the server is used up. Split longer
 /// lists.
@@ -658,6 +659,18 @@ impl Body {
             _ => {}
         }
         (!self.is_empty() && self.reach() <= last).then_some(self)
+    }
+
+    /// The [`UNDERSTANDS`] of the first core that can read it.
+    pub(crate) fn understood_since(&self) -> u32 {
+        match self {
+            Self::Change(Change { key: SettingKey::Saving(saving), .. })
+                if *saving >= Saving::MediaSkipPrivate =>
+            {
+                2
+            }
+            _ => 1,
+        }
     }
 
     /// Whether it is an erasure that names nothing.

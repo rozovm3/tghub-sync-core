@@ -2,7 +2,7 @@ use super::*;
 use crate::chain::tests::{add, device, genesis, revoke, rotation, step};
 use crate::chain::{LogHead, RevokeReason};
 use crate::keys::Scope;
-use crate::record::{decode, encode, flags};
+use crate::record::{UNDERSTANDS, decode, encode, flags};
 use alloc::string::String;
 use std::boxed::Box;
 
@@ -510,6 +510,25 @@ fn which_media_is_not_saved() {
             assert_eq!(all_orders(&records).setting(&SettingKey::Saving(key)), Some(&Value::Number(last)));
         }
     }
+}
+
+/// Whoever adds a setting has to say since when it is understood. Otherwise an older core could not open a snapshot with
+/// it.
+#[test]
+fn since_when_a_setting_is_understood() {
+    let since = |key: SettingKey| {
+        Body::Change(State::default().change(id(1), key, Value::Number(1), NOW * 1000)).understood_since()
+    };
+    let mut known = BTreeMap::<u32, usize>::new();
+    let exception = |item: &Exception| SettingKey::Exception(ChatException { peer: PEER, item: *item });
+    let keys = Saving::ALL.iter().map(|key| SettingKey::Saving(*key));
+    let keys = keys.chain(Ghost::ALL.iter().map(|key| SettingKey::Ghost(*key)));
+    let keys = keys.chain(Exception::ALL.iter().map(exception));
+    for key in keys.chain(Server::ALL.iter().map(|key| SettingKey::Server(*key))) {
+        *known.entry(since(key)).or_default() += 1;
+    }
+    assert_eq!(known, BTreeMap::from([(1, 24 + 14 + 3 + 2), (2, 5)]));
+    assert_eq!(known.last_key_value().unwrap().0, &UNDERSTANDS);
 }
 
 #[test]
