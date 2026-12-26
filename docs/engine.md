@@ -217,6 +217,17 @@ saved by then and not sent yet: use it for "delete everything in this chat". Era
 things to know: `until` alone does not erase versions of a message of which nobody has a copy, so list the keys of such
 versions in `EraseVersions`; and an erased message does not come back, even if another device saves it later.
 
+**Erasing media.** A message whose media is erased stays, and may be edited or deleted later. So say in `EraseMedia` when
+it was erased: `until` is now, in seconds, by the same clock as `captured`. Of the messages in `ids` it erases the media
+of what was saved **not later than that** (`captured <= until`, of each version and of the copy); what is saved later
+keeps its media. `kinds` has nothing to do with `ids`: with `kinds`, `until` also covers media of these kinds in the
+whole chat. Without `until` all media of the messages in `ids` is erased, also what is saved later. So was everything
+erased before there were times, and it stays so.
+
+- Pass the whole list in one record: the engine cuts it, and every piece keeps `until`.
+- If the time of something in `ids` is still to come, because some clock was ahead, the engine erases all media of that
+  message, whenever it is saved. `Merged` comes for it without `until`.
+
 `Evict` removes files from the server only, to make room there. Devices keep theirs.
 
 **How long the server keeps things** (`KeepCopies`, `KeepMedia`). A term takes effect a week after each device has heard
@@ -235,11 +246,16 @@ come with the longer term. Say so beside the setting. To make room at once there
 | `Copy` | insert or replace this message; its text may be fuller than your own. **If the text was another one, keep that too**, see below |
 | `Version` | insert or replace; the key is the message, the date and the hash of the text (`Version::key`) |
 | `EraseMessages` | delete `ids` for good, with their versions and media, whether shown or hidden |
-| `EraseMedia` | delete the files of `ids` for good, keep the messages |
+| `EraseMedia` | delete the files of `ids` for good, keep the messages. With `until` only those of versions and copies with `captured <= until`, by the `captured` that `Merged` has brought; without it all |
 | `EraseVersions` | delete these versions for good |
 | `Seen` | put it in place of the mark, also if it is lower: what a stolen device had marked may go back; it must never cause a request to Telegram |
 | `File` | the file of this message is on the server and can be fetched |
 | `Evict` | the files with these ids are not on the server any more; keep your own |
+
+`EraseMedia` always comes with empty `kinds`: `until` is about the messages in `ids`, never about the whole chat. It comes
+after the copies and versions of the same output, because `captured` may just have become earlier: another device had
+saved the same before. For the same reason it may come again for a message, as `Erased` or as `Merged`. Compare anew each
+time.
 
 A message is named by its chat, **the date Telegram gave it** and its id. Never take the date of an edit, nor the local
 time of a message that is just being sent: one message would get two names. A message is seen if its date and id are
@@ -262,8 +278,11 @@ The engine does not say that there was another, nor does it keep that. So before
 |---|---|
 | `Erased(EraseMessages, EraseMedia, EraseVersions)` | stop showing it, everywhere (chat, search, notifications, export), but **keep the texts and files** |
 | `Merged` with the same | a week later, up to a day more: delete them now |
-| `Returned` with the same | the erasure does not count any more: show it all again, and pass what of it this device has saved itself once more, texts with `Record` and files with `Upload`. `Erased` may follow it all the same, if it turns out that whoever had the erasure taken back was not to be trusted |
+| `Returned` with the same | the erasure does not count any more: show it all again, and pass what of it this device has saved itself once more, texts with `Record` and files with `Upload`. Its files count as not on the server until `Merged` brings their `File`, in the same output if they still are. `Erased` may follow it all the same, if it turns out that whoever had the erasure taken back was not to be trusted |
 
+- Media of one message may have been erased several times, each time up to another `until`. Each comes as `Erased`, and as
+  `Merged` a week later, by itself. `Returned` gives back all that is hidden up to its `until`; if an earlier erasure
+  still counts, `Erased` or `Merged` with that `until` follows in the same output.
 - What the user erases on this very device is deleted at once: do so when you pass the record. `Merged` comes for it
   directly, also for what other devices had erased there before.
 - **Do not promise more than that.** On this device it is gone at once. On the others it disappears as soon as they are
@@ -541,5 +560,15 @@ by that one: if it gives it something wrong, only the new one stops.
   tried with up to 60 000 messages, not on a telephone. By calculation several hundred thousand need hundreds of MB, on
   every device and as long as the engine runs. `KeepCopies` limits that.
 - An erasure by time counts up to the moment the client names. Take the date of a message for it, not that of a clock.
+  For the media of the messages in `ids` it is the clock, corrected by Telegram's, because `captured` is.
+- What is erased up to a moment is told by the clocks of the devices. If the one that has saved something was ahead of
+  the one that erases it, by more than the time between, and the latter has not heard of it yet, that media stays. Of a
+  version several devices have saved the earliest time counts, so one right clock is enough. A copy or version dated more than
+  a day ahead waits, and an erasure dated more than 5 minutes ahead erases at first only what is there.
+- With `KeepCopies`, a version whose media was erased leaves the snapshots in time. If a device that was off all the while
+  then saves the same version as new, a device connected since shows it with its media. To rule that out, erase the
+  version, not only its media.
+- A device with a core from before there were times takes every `EraseMedia` with `ids` for one without a time, and so
+  does whoever starts from its snapshot. Update all devices.
 - In a build with `panic = "abort"`, such as this workspace's release profile, a bug in the core ends the process
   instead of returning `TGSYNC_BROKEN`.

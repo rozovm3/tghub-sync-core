@@ -12,7 +12,7 @@ use crate::chain::{Chain, Hash, Id, LogHead, Session};
 use crate::codec::{Codec, structure};
 use crate::envelope::Log;
 use crate::keys::Scope;
-use crate::merge::{Entry, Slot};
+use crate::merge::{ALWAYS, Entry, Slot};
 use crate::record::{Announcement, Body, File, Held, Reached, Stamp, Target};
 
 pub(super) const IDENTITY: u8 = b'i';
@@ -42,6 +42,8 @@ pub(super) const DELETE: u8 = b'x';
 pub(super) const MARK: u8 = b't';
 /// What another device has erased, by scope and slot: since when it is hidden.
 pub(super) const HIDDEN: u8 = b'h';
+/// The same for media erased up to a moment, by scope, moment and slot.
+pub(super) const HIDDEN_MEDIA: u8 = b'o';
 /// Files on the server that another device has erased: since when.
 pub(super) const KEPT_BLOB: u8 = b'b';
 
@@ -349,7 +351,13 @@ impl Loading {
             }
             HIDDEN => {
                 let (code, slot) = rest.split_first().ok_or(Malformed)?;
-                engine.hidden.insert((scope(code)?, decoded(slot)?), decoded(value)?);
+                engine.hidden.insert((scope(code)?, decoded(slot)?, ALWAYS), decoded(value)?);
+            }
+            HIDDEN_MEDIA => {
+                let (code, rest) = rest.split_first().ok_or(Malformed)?;
+                let (until, slot) = rest.split_first_chunk::<4>().ok_or(Malformed)?;
+                let key = (scope(code)?, decoded(slot)?, u32::from_be_bytes(*until));
+                engine.hidden.insert(key, decoded(value)?);
             }
             KEPT_BLOB => {
                 engine.kept.insert(id()?, decoded(value)?);

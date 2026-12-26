@@ -30,8 +30,15 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// Takes out what a record erases.
-    fn split(&mut self, scope: Scope, body: &Body) -> Self {
+    /// When each copy and version was saved.
+    fn times(&self) -> impl Iterator<Item = ((Scope, Target), u32)> {
+        let copies = self.copies.iter().map(|((scope, key), copy)| ((*scope, Target::Copy(*key)), copy.captured));
+        let versions = self.versions.iter();
+        copies.chain(versions.map(|((scope, key), version)| ((*scope, Target::Version(*key)), version.captured)))
+    }
+
+    /// Takes out what a record erases. `saved`: when what is here or elsewhere was saved.
+    fn split(&mut self, scope: Scope, body: &Body, saved: &BTreeMap<(Scope, Target), u32>) -> Self {
         let named = |ids: &[MsgId], key: &MsgKey| ids.contains(&key.within());
         let late = |until: &Option<u32>, at: u32| until.is_some_and(|until| at <= until);
         let copies = self.copies.extract_if(.., |(s, key), copy| {
@@ -59,7 +66,10 @@ impl Saved {
                     Body::EraseMessages(e) => {
                         e.peer == message.peer && named(&e.ids, message) || copies.contains_key(&(scope, *message))
                     }
-                    Body::EraseMedia(e) => e.peer == message.peer && named(&e.ids, message),
+                    Body::EraseMedia(e) => {
+                        let in_time = |until| saved.get(&(scope, target.clone())).is_none_or(|at| *at <= until);
+                        e.peer == message.peer && named(&e.ids, message) && e.until.is_none_or(in_time)
+                    }
                     Body::EraseVersions(e) => matches!(target, Target::Version(key) if e.keys.contains(key)),
                     _ => false,
                 }
@@ -115,6 +125,10 @@ pub struct View {
 }
 
 impl View {
+    fn times(&self) -> BTreeMap<(Scope, Target), u32> {
+        self.gone.times().chain(self.hidden.times()).chain(self.shown.times()).collect()
+    }
+
     pub fn apply(&mut self, event: &Event) {
         match event {
             // The joined state, also if that is less than before.
@@ -122,11 +136,13 @@ impl View {
                 self.seen.insert((*peer, *root), *last);
             }
             Event::Erased(Merged { scope, body }) => {
-                let erased = self.shown.split(*scope, body);
+                let erased = self.shown.split(*scope, body, &self.times());
                 self.hidden.add(erased);
             }
             Event::Returned(Merged { scope, body }) => {
-                let back = self.hidden.split(*scope, body);
+                let mut back = self.hidden.split(*scope, body, &self.times());
+                // If they still are, that is told again.
+                back.files.values_mut().for_each(|(_, stored)| *stored = false);
                 self.shown.add(back);
             }
             Event::Gone(Gone { scope, what, .. }) => {
@@ -176,9 +192,10 @@ impl View {
                 self.shown.versions.insert((scope, version.key()), version);
             }
             Body::EraseMessages(_) | Body::EraseVersions(_) | Body::EraseMedia(_) => {
-                self.shown.split(scope, body);
-                self.hidden.split(scope, body);
-                self.gone.split(scope, body);
+                let saved = self.times();
+                [&mut self.shown, &mut self.hidden, &mut self.gone].into_iter().for_each(|from| {
+                    from.split(scope, body, &saved);
+                });
             }
             Body::Seen(Seen { peer, root, last }) => {
                 let known = self.seen.entry((peer, root)).or_insert(last);
@@ -446,7 +463,15 @@ impl World {
             phone.view.apply(event);
             match event {
                 Event::Returned(Merged { scope, body }) => {
-                    let Saved { copies, versions, .. } = phone.view.shown.clone().split(*scope, body);
+                    let saved = phone.view.times();
+                    let Saved { copies, versions, files } = phone.view.shown.clone().split(*scope, body, &saved);
+                    if let Body::EraseMedia(_) = body {
+                        let own = files.into_keys().filter_map(|(_, target)| {
+                            let data = phone.media.get(&target)?.clone();
+                            Some((target, data))
+                        });
+                        uploads.extend(own);
+                    }
                     let targets = copies.into_keys().map(|(_, key)| Target::Copy(key));
                     let targets = targets.chain(versions.into_keys().map(|(_, key)| Target::Version(key)));
                     let targets = targets.map(|target| (*scope, target));
@@ -915,6 +940,12 @@ pub fn copy(id: u32, captured: u32, words: &str) -> Body {
         reactions: vec![],
     };
     Body::Copy(Copy { key: key(id), captured, flags: flags::DELETED, content })
+}
+
+/// With a photo.
+pub fn picture(id: u32, date: u32, captured: u32) -> Version {
+    let text = Text::new(alloc::format!("version of {date}"), vec![]);
+    Version { message: key(id), date, captured, text, media: Some(photo()) }
 }
 
 pub fn version(id: u32, date: u32, captured: u32) -> Body {

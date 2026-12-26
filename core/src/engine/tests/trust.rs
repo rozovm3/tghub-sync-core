@@ -838,3 +838,91 @@ fn it_cannot_hurry_the_server() {
         world.check(&[a, b]);
     }
 }
+
+/// Media of one message erased by its owner, and later by a stolen device: only the second one is taken back.
+#[test]
+fn the_later_erasure_of_media_is_taken_back() {
+    // Whether the first one was so long ago that this has been deleted for good, and whether the second one has a time.
+    for (long_ago, timed) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut world = World::new();
+        let a = world.first();
+        let (b, c) = (world.connect(a), world.connect(a));
+        let save = |world: &mut World, date| {
+            let version = picture(1, date, (world.now / 1000) as u32);
+            let target = Target::Version(version.key());
+            world.record(a, Scope::Main, Body::Version(version));
+            world.upload(a, target.clone(), vec![date as u8; 10], false);
+            world.settle();
+            target
+        };
+        let erase = |world: &mut World, who: usize, timed: bool| {
+            let until = timed.then_some((world.now / 1000) as u32);
+            let body = EraseMedia { peer: PEER, ids: vec![at(1)], kinds: vec![], until };
+            world.record(who, Scope::Main, Body::EraseMedia(body));
+            world.settle();
+        };
+        let first = save(&mut world, 1);
+        world.pass(HOUR);
+        erase(&mut world, b, true);
+        world.pass(if long_ago { 9 * DAY } else { 26 * HOUR });
+        let second = save(&mut world, 2);
+        world.pass(HOUR);
+        let since = world.now;
+        world.pass(10 * MINUTE);
+        erase(&mut world, c, timed);
+        let of = |world: &World, target: &Target| {
+            let (view, target) = (&world.phones[a].view, (Scope::Main, target.clone()));
+            (view.shown.files.contains_key(&target), view.hidden.files.contains_key(&target))
+        };
+        assert_eq!([&first, &second].map(|target| of(&world, target)), [(false, !long_ago), (false, true)]);
+        world.pass(3 * DAY);
+        let command = revoke(&world, c, since);
+        world.must(b, command);
+        world.settle();
+        assert_eq!([&first, &second].map(|target| of(&world, target)), [(false, !long_ago), (true, false)]);
+        world.check(&[a, b]);
+        world.pass(9 * DAY);
+        assert_eq!([&first, &second].map(|target| of(&world, target)), [(false, false), (true, false)]);
+        assert!(world.phones[a].engine.hidden.is_empty());
+        world.check(&[a, b]);
+    }
+}
+
+/// A stolen device claims to have had a photo before it was erased, that was saved only after. It is not deleted for good
+/// at once, neither here nor on the server, and is shown again.
+#[test]
+fn a_false_time_does_not_erase_for_good() {
+    let mut world = World::new();
+    let a = world.first();
+    let (b, c) = (world.connect(a), world.connect(a));
+    let until = (world.now / 1000) as u32;
+    let body = EraseMedia { peer: PEER, ids: vec![at(1)], kinds: vec![], until: Some(until) };
+    world.record(b, Scope::Main, Body::EraseMedia(body));
+    world.pass(9 * DAY);
+    let version = picture(1, 1, (world.now / 1000) as u32);
+    let target = Target::Version(version.key());
+    world.record(a, Scope::Main, Body::Version(version.clone()));
+    world.upload(a, target.clone(), vec![7; 10], false);
+    world.pass(HOUR);
+    let since = world.now;
+    world.pass(10 * MINUTE);
+    world.record(c, Scope::Main, Body::Version(Version { captured: until - 5, ..version }));
+    world.settle();
+    let of = |world: &World| {
+        let (view, target) = (&world.phones[a].view, (Scope::Main, target.clone()));
+        (view.shown.files.contains_key(&target), view.hidden.files.contains_key(&target))
+    };
+    assert_eq!(of(&world), (false, true));
+    world.must(a, Command::Cleanup(()));
+    world.pass(4 * DAY);
+    assert_eq!(world.server.blobs.values().filter(|blob| blob.key.is_some()).count(), 1);
+    let command = revoke(&world, c, since);
+    world.must(b, command);
+    world.settle();
+    assert_eq!(of(&world), (true, false));
+    world.check(&[a, b]);
+    world.pass(9 * DAY);
+    assert_eq!(of(&world), (true, false));
+    assert_eq!(world.server.blobs.values().filter(|blob| blob.key.is_some()).count(), 1);
+    world.check(&[a, b]);
+}

@@ -21,7 +21,7 @@ use crate::codec::{Codec, variants};
 use crate::crypto::sha256;
 use crate::envelope::{self, Accepted, Envelope, MAX_RECORD};
 use crate::keys::{Purpose, scope_key};
-use crate::merge::Slot;
+use crate::merge::{ALWAYS, Slot};
 use crate::record::{
     self, Body, Broken, Copy, EraseMedia, EraseMessages, EraseVersions, Evict, MsgId, Peer, Reached, Report,
     SettingKey, Target, UNDERSTANDS, Value, VersionKey,
@@ -92,7 +92,7 @@ fn chunks<T: Clone>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
     if items.is_empty() { Vec::from([items]) } else { items.chunks(size).map(<[T]>::to_vec).collect() }
 }
 
-/// Cuts long lists. What goes by time goes with the first piece.
+/// Cuts long lists. What goes by time goes with the first piece; the time media was erased at is that of all pieces.
 fn split(body: Body) -> Vec<Body> {
     fn pieces<T: Clone>(
         items: Vec<T>,
@@ -114,10 +114,10 @@ fn split(body: Body) -> Vec<Body> {
             })
         }
         Body::EraseMedia(EraseMedia { peer, ids, kinds, until }) => {
-            pieces(ids, REMOVED_MESSAGES, until, |ids, until| {
-                let kinds = if until.is_some() { kinds.clone() } else { Vec::new() };
-                Body::EraseMedia(EraseMedia { peer, ids, kinds, until })
-            })
+            let mut kinds = Some(kinds);
+            let pieces = chunks(ids, REMOVED_MESSAGES).into_iter();
+            let piece = |ids| EraseMedia { peer, ids, kinds: kinds.take().unwrap_or_default(), until };
+            pieces.map(piece).map(Body::EraseMedia).collect()
         }
         Body::Evict(Evict { blobs }) => {
             pieces(blobs, REMOVED_FILES, None, |blobs, _| Body::Evict(Evict { blobs }))
@@ -167,10 +167,12 @@ impl Engine {
         }
         if removes(&body) {
             let before = self.stored_blobs();
-            for piece in split(body.clone()) {
-                self.write(now, scope, piece);
+            for body in self.by_the_clock(now, scope, body) {
+                for piece in split(body.clone()) {
+                    self.write(now, scope, piece);
+                }
+                self.erased_by_user(scope, &body);
             }
-            self.erased_by_user(scope, &body);
             let after = self.stored_blobs();
             before.difference(&after).for_each(|blob| self.delete_blob(*blob));
             return Ok(());
@@ -1031,14 +1033,18 @@ impl Engine {
         let merged = |body| Event::Merged(Merged { scope, body });
         let mut events = Vec::new();
         let (mut hidden, mut erased) = (Vec::new(), Vec::new());
+        let mut media = BTreeSet::new();
         for slot in slots {
+            media.extend(state.erased_with(slot).map(|(key, _)| key));
             let entries = state.stored(slot);
             let mut bodies = entries.into_iter().filter_map(|entry| entry.record());
             match slot {
-                Slot::Dead(_) | Slot::DeadVersion(_) | Slot::DeadMedia(_) => {
-                    let kept = self.hidden.contains_key(&(scope, slot.clone()));
-                    bodies.for_each(|_| if kept { hidden.push(slot) } else { erased.push(slot) });
+                Slot::Dead(_) | Slot::DeadVersion(_) => {
+                    let kept = self.hidden.contains_key(&(scope, slot.clone(), ALWAYS));
+                    let erased = if kept { &mut hidden } else { &mut erased };
+                    erased.extend(bodies.next().map(|_| (slot, ALWAYS)));
                 }
+                Slot::DeadMedia(key) => media.extend(bodies.next().map(|_| *key)),
                 Slot::Item(key) => match (bodies.next(), state.item(key)) {
                     (Some(body), Some(_)) => events.push(merged(body)),
                     (Some(_), None) => events.push(Event::Hidden(*key)),
@@ -1072,8 +1078,14 @@ impl Engine {
                 Slot::Seen(_) | Slot::Version(_) | Slot::Evicted(_) => events.extend(bodies.map(merged)),
             }
         }
-        let hidden = erasures(hidden).into_iter().map(|body| Event::Erased(Merged { scope, body }));
-        hidden.chain(erasures(erased).into_iter().map(merged)).chain(events).collect()
+        let kept = |body| Event::Erased(Merged { scope, body });
+        let first = erasures(hidden).into_iter().map(kept).chain(erasures(erased).into_iter().map(merged));
+        // The client compares when each copy and version was saved, so it has to have been told that before.
+        let [hidden, erased] = self
+            .media_erased(scope, media)
+            .map(|media| erasures(media.iter().map(|(slot, until)| (slot, *until))));
+        let last = hidden.into_iter().map(kept).chain(erased.into_iter().map(merged));
+        first.chain(events).chain(last).collect()
     }
 
     pub(super) fn show(&mut self, after: Option<Vec<u8>>) -> Result<(), Error> {

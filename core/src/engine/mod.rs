@@ -186,7 +186,7 @@ pub struct Engine {
     deletes: BTreeSet<Id>,
     marks: BTreeMap<(Id, u64), Mark>,
     /// What other devices have erased and is still kept, and since when. With a message also the versions it had.
-    hidden: BTreeMap<(Scope, crate::merge::Slot), u64>,
+    hidden: BTreeMap<erased::Hidden, u64>,
     kept: BTreeMap<Id, u64>,
 
     // Not saved: a restart begins from here.
@@ -260,8 +260,8 @@ pub struct Engine {
     told: Told,
 
     local: Option<Merged>,
-    /// Erasures of this call that are the user's own.
-    erased_here: BTreeSet<(Scope, crate::merge::Slot)>,
+    /// Erasures of this call that are the user's own; of media up to when, otherwise `ALWAYS`.
+    erased_here: BTreeMap<(Scope, crate::merge::Slot), u32>,
     changed_logs: BTreeSet<Id>,
     devices_changed: bool,
     saved_meta: Vec<u8>,
@@ -347,7 +347,7 @@ impl Engine {
             keys_ahead: None,
             told: Told::default(),
             local: None,
-            erased_here: BTreeSet::new(),
+            erased_here: BTreeMap::new(),
             changed_logs: BTreeSet::new(),
             devices_changed: false,
             saved_meta: Vec::new(),

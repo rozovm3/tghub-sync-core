@@ -307,7 +307,9 @@ structure! {
 }
 
 structure! {
-    /// Media erased everywhere; the messages stay. `until` applies to the listed kinds.
+    /// Media erased everywhere; the messages stay. `until` is when that was: of the messages in `ids` it erases what
+    /// had been saved by then, of the listed kinds also what others had saved in this chat by then. Without it all media
+    /// of the messages in `ids` is meant, whenever it is saved.
     EraseMedia { peer: Peer, ids: Vec<MsgId>, kinds: Vec<MediaKind>, until: Option<u32>, }
 }
 
@@ -646,8 +648,10 @@ impl Body {
     /// Whether it is an erasure that names nothing.
     fn is_empty(&self) -> bool {
         match self {
-            Self::EraseMessages(EraseMessages { ids, until, .. })
-            | Self::EraseMedia(EraseMedia { ids, until, .. }) => ids.is_empty() && until.is_none(),
+            Self::EraseMessages(EraseMessages { ids, until, .. }) => ids.is_empty() && until.is_none(),
+            Self::EraseMedia(EraseMedia { ids, kinds, until, .. }) => {
+                ids.is_empty() && (until.is_none() || kinds.is_empty())
+            }
             Self::EraseVersions(EraseVersions { keys, until, .. }) => keys.is_empty() && until.is_none(),
             _ => false,
         }
@@ -674,8 +678,15 @@ impl Body {
                     .map(|(ids, until)| Self::EraseMessages(EraseMessages { peer, ids, until }))
             }
             Self::EraseMedia(EraseMedia { peer, ids, kinds, until }) => {
-                halves(ids, until, now, |message| message.date)
-                    .map(|(ids, until)| Self::EraseMedia(EraseMedia { peer, ids, kinds: kinds.clone(), until }))
+                let half = |ids, kinds, until| Self::EraseMedia(EraseMedia { peer, ids, kinds, until });
+                let [(present, time), (later, ahead)] = halves(ids.clone(), until, now, |message| message.date);
+                if ahead.is_some() {
+                    // What has been saved by now is erased now.
+                    let time = u32::try_from(now).unwrap_or(u32::MAX);
+                    [half(present, Vec::new(), Some(time)), half(ids, kinds, ahead)]
+                } else {
+                    [half(present, kinds, time), half(later, Vec::new(), until)]
+                }
             }
             Self::EraseVersions(EraseVersions { peer, keys, until }) => {
                 halves(keys, until, now, VersionKey::since)
@@ -691,9 +702,11 @@ impl Body {
     /// When the first part of it can be merged.
     pub(crate) fn due(&self) -> u64 {
         let first = match self {
-            Self::EraseMessages(EraseMessages { ids, until, .. })
-            | Self::EraseMedia(EraseMedia { ids, until, .. }) => {
+            Self::EraseMessages(EraseMessages { ids, until, .. }) => {
                 ids.iter().map(|message| message.date).chain(*until).min()
+            }
+            Self::EraseMedia(EraseMedia { ids, until, .. }) => {
+                ids.iter().map(|message| message.date).min().max(*until)
             }
             Self::EraseVersions(EraseVersions { keys, until, .. }) => {
                 keys.iter().map(VersionKey::since).chain(*until).min()

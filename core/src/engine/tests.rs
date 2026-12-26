@@ -1525,9 +1525,26 @@ fn what_a_start_hands_out() {
     }
 }
 
+/// Versions with a photo of a few messages, and erasures of their media at different times.
+fn erase_or_save_media(world: &mut World, others: &[usize]) {
+    let who = others[world.dice(others.len() as u64) as usize];
+    let (id, now) = (world.dice(4) as u32 + 1, seconds(world));
+    if world.dice(2) == 0 {
+        let version = picture(id, world.dice(4) as u32, now);
+        let target = Target::Version(version.key());
+        world.record(who, Scope::Main, Body::Version(version));
+        let size = 20 + world.dice(3) as usize;
+        world.upload(who, target, media(size), false);
+        return;
+    }
+    let until = [None, Some(now - 3600), Some(now + 900), Some(now), Some(now), Some(now)][world.dice(6) as usize];
+    let ids = if world.dice(4) == 0 { (1..5).map(at).collect() } else { vec![at(id)] };
+    world.record(who, Scope::Main, Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds: vec![], until }));
+}
+
 /// Anything, on any of three devices, with trouble all the time. In some stories one of them is stolen, but
 /// not where the server is restored as well: nobody could bring back what a removed device had written.
-fn chaos(seed: u64, steps: usize, page: usize) {
+fn chaos(seed: u64, steps: usize, page: usize, media_erased: bool) {
     let mut world = World::new();
     world.server.page = page;
     (0..seed).for_each(|_| {
@@ -1555,6 +1572,9 @@ fn chaos(seed: u64, steps: usize, page: usize) {
             let revoke = Revoke { device, ended: false, since: Some(since) };
             let who = others[world.dice(2) as usize];
             world.must(who, Command::Revoke(revoke));
+        }
+        if media_erased && world.dice(3) == 0 {
+            erase_or_save_media(&mut world, &others);
         }
         let who = world.dice(others.len() as u64) as usize;
         let id = world.dice(60) as u32 + 1;
@@ -1618,19 +1638,20 @@ fn chaos(seed: u64, steps: usize, page: usize) {
     world.check(&others);
 }
 
-fn chaos_of(seeds: core::ops::Range<u64>, page: usize) {
+fn chaos_of(seeds: core::ops::Range<u64>, page: usize, media_erased: bool) {
     for seed in seeds {
-        let result = std::panic::catch_unwind(|| chaos(seed, 120, page));
-        assert!(result.is_ok(), "seed {seed}, {page} at once");
+        let result = std::panic::catch_unwind(|| chaos(seed, 120, page, media_erased));
+        assert!(result.is_ok(), "seed {seed}, {page} at once, {media_erased}");
     }
 }
 
 #[test]
 fn anything_may_happen() {
-    chaos_of(0..30, server::PAGE);
-    chaos_of(30..60, 1000);
+    chaos_of(0..30, server::PAGE, false);
+    chaos_of(30..60, 1000, false);
+    chaos_of(60..90, 1000, true);
     // A device that was off while another one was removed.
-    chaos_of(4105..4106, 1000);
+    chaos_of(4105..4106, 1000, false);
 }
 
 /// After changes to the engine: `cargo test much_more -- --ignored`.
@@ -1640,7 +1661,10 @@ fn much_more_may_happen() {
     std::thread::scope(|scope| {
         for part in 1..5 {
             for page in [server::PAGE, 1000] {
-                scope.spawn(move || chaos_of(part * 1000..part * 1000 + 250, page));
+                scope.spawn(move || {
+                    chaos_of(part * 1000..part * 1000 + 125, page, false);
+                    chaos_of(part * 1000 + 125..part * 1000 + 250, page, true);
+                });
             }
         }
     });

@@ -377,7 +377,7 @@ fn what_it_has_erased_stays_erased() {
     let photos = [Body::Copy(photo(8, OLD, SAVED)), file(8, OLD, 5, 10)];
     let listed = [ids(&[(8, OLD)]), ids(&later)].concat();
     let theirs = Body::EraseMedia(EraseMedia { peer: PEER, ids: listed, kinds: vec![], until: None });
-    assert!(in_every_way(&[theirs], &photos, 1, |state| state.is_media_erased(&key(8, OLD))));
+    assert!(in_every_way(&[theirs], &photos, 1, |state| state.media_erased(&key(8, OLD)).is_some()));
     let version = version(8, OLD, OLD + 60);
     let theirs = EraseVersions { peer: PEER, keys: vec![version.key()], until: None };
     let none = |state: &State| state.versions(version.message).count() == 0;
