@@ -449,7 +449,7 @@ impl Engine {
             false => self.join_states(now, old, for_now),
         }
         // Others may have erased some of them.
-        let erased: Vec<Id> = stored.difference(&self.stored_blobs()).copied().collect();
+        let erased: Vec<_> = stored.difference(&self.stored_blobs()).map(|blob| (*blob, true)).collect();
         self.keep_blobs(now, erased);
         self.told.warnings.retain(|warning| !matches!(warning, Warning::NoSnapshot(_)));
     }

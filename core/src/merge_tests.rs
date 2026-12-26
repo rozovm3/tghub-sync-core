@@ -1136,6 +1136,28 @@ fn a_state_is_saved_piece_by_piece() {
     }
 }
 
+/// Named again after it has gone, a file is not needed until then.
+#[test]
+fn which_files_a_record_may_take() {
+    let mut state = State::default();
+    state.apply(id(1), copy(1, T), NOW);
+    for (message, blob) in [(1, 1), (1, 2), (2, 3)] {
+        state.apply(id(1), Body::File(file(Target::Copy(key(message)), blob, 10)), NOW);
+    }
+    let evict = Body::Evict(Evict { blobs: vec![[1; 16]] });
+    assert_eq!(state.blobs_at_risk(&evict), [([1; 16], true)]);
+    // Of the second message nothing is known yet.
+    let all = [erase(&[1, 2], None), erase(&[], Some(T))];
+    for body in &all {
+        assert_eq!(state.blobs_at_risk(body), [([1; 16], true), ([2; 16], true), ([3; 16], false)]);
+    }
+    state.apply(id(1), evict.clone(), NOW);
+    assert_eq!(state.blobs_at_risk(&evict), [([1; 16], false)]);
+    for body in &all {
+        assert_eq!(state.blobs_at_risk(body), [([1; 16], false), ([2; 16], true), ([3; 16], false)]);
+    }
+}
+
 #[test]
 fn an_upload_made_twice_is_surplus() {
     let mut state = State::default();

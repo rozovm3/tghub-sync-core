@@ -195,10 +195,12 @@ impl Engine {
         }
     }
 
-    /// The server is not to be told yet that these files are garbage: a record of another device has erased them.
-    pub(super) fn keep_blobs(&mut self, now: u64, blobs: impl IntoIterator<Item = Id>) {
-        for blob in blobs {
-            if !self.kept.contains_key(&blob) {
+    /// The server is not to be told yet that these files are garbage: a record of another device may have erased them.
+    /// Those that were needed until now have their week from now, also if they had been named before.
+    pub(super) fn keep_blobs(&mut self, now: u64, blobs: impl IntoIterator<Item = (Id, bool)>) {
+        for (blob, needed) in blobs {
+            let known = self.kept.get(&blob);
+            if known.is_none() || needed && known != Some(&now) {
                 self.put(row(KEPT_BLOB, &[&blob]), encoded(&now));
                 self.kept.insert(blob, now);
             }

@@ -963,3 +963,98 @@ fn a_false_time_does_not_erase_for_good() {
     assert_eq!(world.server.blobs.values().filter(|blob| blob.key.is_some()).count(), 1);
     world.check(&[a, b]);
 }
+
+/// The record alone, without what a client does with it: that device touches nothing on the server.
+fn write_only(world: &mut World, who: usize, body: Body) {
+    let now = world.now;
+    world.phones[who].engine.write(now, Scope::Main, body);
+    world.must(who, Command::Tick(()));
+}
+
+/// Only the server has a file by now, and what another device does to it is taken back two days later.
+fn a_file_only_the_server_has(harm: impl Fn(&mut World, [usize; 3], &Version)) {
+    let mut world = World::new();
+    world.server.page = 1000;
+    let a = world.first();
+    let (b, c, d) = (world.connect(a), world.connect(a), world.connect(a));
+    let version = picture(1, 1, (world.now / 1000) as u32);
+    let target = Target::Version(version.key());
+    world.record(d, Scope::Main, Body::Version(version.clone()));
+    world.upload(d, target.clone(), vec![7; 10], false);
+    world.pass(HOUR);
+    let blob = world.state(a, Scope::Main).file_of(&target).unwrap().0.blob;
+    world.must(d, Command::Leave(()));
+    world.pass(26 * HOUR);
+    let since = world.now;
+    world.pass(HOUR);
+    harm(&mut world, [a, b, c], &version);
+    world.pass(DAY);
+    world.must(a, Command::Cleanup(()));
+    world.pass(DAY);
+    assert!(world.server.blobs.contains_key(&blob));
+    let command = revoke(&world, c, since);
+    world.must(a, command);
+    world.pass(HOUR);
+    assert!(world.server.blobs.contains_key(&blob));
+}
+
+fn erase_media(until: Option<u32>) -> Body {
+    Body::EraseMedia(EraseMedia { peer: PEER, ids: vec![at(1)], kinds: vec![], until })
+}
+
+fn erase_messages(ids: Vec<MsgId>, until: Option<u32>) -> Body {
+    Body::EraseMessages(EraseMessages { peer: PEER, ids, until })
+}
+
+/// A file stays on the server for a week from when it was erased, whatever was erased nearby before.
+#[test]
+fn the_week_of_a_file_begins_when_it_is_erased() {
+    const EARLY: u32 = (START / 1000) as u32 - 1000;
+    type Erasure = fn(&Version) -> Body;
+    let ways: [(Body, Erasure); 3] = [
+        (erase_media(Some(EARLY)), |version| Body::Version(Version { captured: EARLY - 1000, ..version.clone() })),
+        (erase_media(Some(EARLY)), |_| erase_media(None)),
+        (erase_messages(vec![], Some(1)), |version| erase_messages(vec![version.message.within()], None)),
+    ];
+    for (nearby, erasure) in ways {
+        a_file_only_the_server_has(|world, [a, _, c], version| {
+            write_only(world, c, nearby.clone());
+            world.pass(6 * DAY + 20 * HOUR);
+            let target = Target::Version(version.key());
+            assert!(world.state(a, Scope::Main).file_of(&target).is_some_and(|(_, stored)| stored));
+            write_only(world, c, erasure(version));
+        });
+    }
+}
+
+/// The same if this device was off then and learns of it from a snapshot.
+#[test]
+fn a_file_erased_while_this_device_was_off() {
+    a_file_only_the_server_has(|world, [a, b, c], _| {
+        write_only(world, c, erase_messages(vec![], Some(1)));
+        world.pass(4 * DAY);
+        world.phones[a].online = false;
+        world.pass(HOUR);
+        write_only(world, c, erase_media(None));
+        for id in 100..200 {
+            world.copy(b, id, "later");
+            world.settle_for(20 * MINUTE);
+        }
+        world.pass(9 * HOUR);
+        world.server.compact_behind_newest();
+        world.phones[a].online = true;
+        world.must(a, Command::Listen(true));
+        world.settle();
+        assert!(!world.phones[a].engine.meta.begun.is_empty());
+    });
+}
+
+/// And if another upload has taken its place.
+#[test]
+fn a_file_that_was_replaced() {
+    a_file_only_the_server_has(|world, [.., c], version| {
+        let target = Target::Version(version.key());
+        let file = File { target, blob: [8; 16], size: 20, content: [8; 32] };
+        write_only(world, c, Body::File(file));
+    });
+}

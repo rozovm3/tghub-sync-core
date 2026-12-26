@@ -1179,15 +1179,20 @@ impl State {
         files.filter(|(_, stored)| *stored).map(|(file, _)| file)
     }
 
-    /// The files on the server that merging this record may take from what [`State::stored_blobs`] names.
-    pub(crate) fn blobs_at_risk(&self, body: &Body) -> Vec<Id> {
-        let of = |target: &Target| self.files.get(target).into_iter().flat_map(BTreeMap::keys).copied();
+    /// The files on the server that merging this record may take from what [`State::stored_blobs`] and
+    /// [`State::surplus_blobs`] name, and whether they do name it now.
+    pub(crate) fn blobs_at_risk(&self, body: &Body) -> Vec<(Id, bool)> {
+        let of = |(target, uploads): (&Target, &BTreeMap<Id, File>)| {
+            let present = self.file_of(target).is_some();
+            let blobs = uploads.keys().map(|blob| (*blob, present && !self.evicted.contains(blob)));
+            blobs.collect::<Vec<_>>()
+        };
         let within = |first: MsgKey, last: MsgKey| {
             let copies = Target::Copy(first)..=Target::Copy(last);
             let (first, last) = (*Self::versions_of(first).start(), *Self::versions_of(last).end());
             let versions = Target::Version(first)..=Target::Version(last);
             let found = self.files.range(copies).chain(self.files.range(versions));
-            found.flat_map(|(_, uploads)| uploads.keys()).copied().collect::<Vec<_>>()
+            found.flat_map(of).collect::<Vec<_>>()
         };
         let all = |peer| within(*Self::messages_of(peer).start(), *Self::messages_of(peer).end());
         // It turns out to have been saved before an erasure.
@@ -1208,16 +1213,19 @@ impl State {
             | Body::EraseMedia(EraseMedia { peer, ids, .. }) => {
                 ids.iter().map(|id| MsgKey::new(*peer, *id)).flat_map(|key| within(key, key)).collect()
             }
-            Body::EraseVersions(erase) => {
-                erase.keys.iter().flat_map(|key| of(&Target::Version(*key)).collect::<Vec<_>>()).collect()
-            }
-            Body::Evict(evict) => evict.blobs.clone(),
+            Body::EraseVersions(erase) => erase
+                .keys
+                .iter()
+                .filter_map(|key| self.files.get_key_value(&Target::Version(*key)))
+                .flat_map(of)
+                .collect(),
+            Body::Evict(evict) => evict.blobs.iter().map(|blob| (*blob, !self.evicted.contains(blob))).collect(),
             _ => Vec::new(),
         }
     }
 
     /// The same for all that [`State::advance`] is going to merge.
-    pub(crate) fn blobs_due(&self, now: u64) -> Vec<Id> {
+    pub(crate) fn blobs_due(&self, now: u64) -> Vec<(Id, bool)> {
         let due = self.waiting.iter().take_while(|((at, _), _)| *at <= now);
         due.flat_map(|(_, held)| self.blobs_at_risk(&held.record)).collect()
     }
