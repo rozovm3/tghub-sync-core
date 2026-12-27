@@ -169,7 +169,7 @@ fn erased_media_leaves_the_message() {
     let records =
         [(1, with(100, MediaKind::Voice)), (2, with(200, MediaKind::Round)), (1, erase(vec![MediaKind::Round]))];
     let state = all_orders(&records);
-    assert!(state.item(&key(1)).is_some() && state.media_erased(&key(1)) == Some(150));
+    assert!(state.item(&key(1)).is_some() && state.media_erased(&key(1)) == Some(100));
     let state = all_orders(&[(1, with(100, MediaKind::Photo)), (1, erase(vec![MediaKind::Round]))]);
     assert_eq!(state.media_erased(&key(1)), None);
 }
@@ -396,6 +396,50 @@ fn a_film_in_the_copy() {
     }
 }
 
+/// Only media of the erased kind goes, in a version before the copy, in the copy or in a version after it, in whatever
+/// order the records come.
+#[test]
+fn a_kind_erased_leaves_the_others() {
+    for mask in 0..8 {
+        let kinds = [1, 2, 4].map(|bit| if mask & bit > 0 { MediaKind::Photo } else { MediaKind::Voice });
+        let version = |date, captured, kind| {
+            let media = Some(photo(kind));
+            Version { message: key(1), date, captured, text: text("old"), media }
+        };
+        let (first, last) = (version(10, 100, kinds[0]), version(20, 300, kinds[2]));
+        let content = Content { media: Some(photo(kinds[1])), ..content("") };
+        let copied = Copy { key: key(1), captured: 200, flags: flags::DELETED, content };
+        let targets = [Target::Version(first.key()), Target::Copy(key(1)), Target::Version(last.key())];
+        let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until: Some(400) };
+        let mut records =
+            vec![Body::Version(first), Body::Copy(copied), Body::Version(last), Body::EraseMedia(erase)];
+        records.extend((1..).zip(&targets).map(|(blob, target)| Body::File(file(target.clone(), blob, 9))));
+        let state = all_orders(&records.into_iter().map(|body| (1, body)).collect::<Vec<_>>());
+        for state in [&state, &copied_at(&state, NOW)] {
+            let left = targets.clone().map(|target| state.file_of(&target).is_some());
+            assert_eq!(left, kinds.map(|kind| kind != MediaKind::Photo), "{kinds:?}");
+        }
+        // As much as can be told without what stays.
+        let gone = [100, 200, 300].into_iter().zip(kinds).take_while(|(_, kind)| *kind == MediaKind::Photo);
+        assert_eq!(state.media_erased(&key(1)), gone.map(|(captured, _)| captured).last());
+    }
+}
+
+/// The client is told of all media of the message up to that moment, so what it has no kind for is gone too.
+#[test]
+fn a_file_of_no_known_kind() {
+    let version = |date, captured, media| Version { message: key(1), date, captured, text: text("old"), media };
+    let (first, last) = (version(10, 100, None), version(20, 300, Some(photo(MediaKind::Photo))));
+    let copied = Copy { key: key(1), captured: 200, flags: flags::DELETED, content: content("") };
+    let targets = [Target::Version(first.key()), Target::Copy(key(1)), Target::Version(last.key())];
+    let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until: Some(400) };
+    let mut records = vec![Body::Version(first), Body::Copy(copied), Body::Version(last), Body::EraseMedia(erase)];
+    records.extend((1..).zip(&targets).map(|(blob, target)| Body::File(file(target.clone(), blob, 9))));
+    let state = all_orders(&records.into_iter().map(|body| (1, body)).collect::<Vec<_>>());
+    assert_eq!(state.media_erased(&key(1)), Some(300));
+    assert!(targets.iter().all(|target| state.file_of(target).is_none()));
+}
+
 /// A device that was off has saved the same version later than the others, or has only its file.
 #[test]
 fn erased_media_is_not_brought_back() {
@@ -425,6 +469,8 @@ fn an_erasure_of_media_from_the_future() {
     let erase = |ids, kinds| EraseMedia { peer: PEER, ids, kinds, until: Some(T + 3 * day) };
     for (ids, kinds) in [(one, vec![MediaKind::Photo]), (both, vec![])] {
         let (mut early, mut late) = (State::default(), State::default());
+        // The second one is not named.
+        let by_kind = !kinds.is_empty();
         let body = Body::EraseMedia(erase(ids, kinds));
         early.apply(id(1), saved(1, T - 5), NOW);
         assert_eq!(early.apply(id(1), body.clone(), NOW), Outcome::Applied);
@@ -439,7 +485,8 @@ fn an_erasure_of_media_from_the_future() {
             late.apply(id(1), record, end);
         }
         assert!(early.waiting.is_empty() && early == late);
-        assert_eq!([1, 2].map(|n| late.media_erased(&key(n))), [Some(T + 3 * day); 2]);
+        let second = if by_kind { T + day } else { T + 3 * day };
+        assert_eq!([1, 2].map(|n| late.media_erased(&key(n))), [T + 3 * day, second].map(Some));
     }
 }
 

@@ -1525,10 +1525,21 @@ fn what_a_start_hands_out() {
     }
 }
 
-/// Versions with a photo of a few messages, and erasures of their media at different times.
+/// Versions and copies with a photo or a video of a few messages, and erasures of their media at different times.
 fn erase_or_save_media(world: &mut World, others: &[usize], versions: bool) {
     let who = others[world.dice(others.len() as u64) as usize];
     let (id, now) = (world.dice(4) as u32 + 1, seconds(world));
+    if world.dice(6) == 0 {
+        // Of odd messages the copy has a video.
+        let Body::Copy(mut copied) = copy(id, now, "words") else { unreachable!() };
+        copied.content.media = picture(id, 1, now).media;
+        copied.content.media.as_mut().unwrap().kind =
+            if id % 2 == 0 { MediaKind::Photo } else { MediaKind::Video };
+        world.record(who, Scope::Main, Body::Copy(copied));
+        let size = 20 + world.dice(3) as usize;
+        world.upload(who, Target::Copy(key(id)), vec![id as u8; size], false);
+        return;
+    }
     if world.dice(2) == 0 {
         let mut version = picture(id, world.dice(4) as u32, now);
         if version.date == 3 {

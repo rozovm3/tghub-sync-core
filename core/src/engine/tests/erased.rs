@@ -406,14 +406,28 @@ fn a_kind_of_media_erased_in_the_whole_chat() {
     world.check(&[a, b]);
 }
 
-/// A film as the media of a version of message 1.
-fn save_film(world: &mut World, who: usize, date: u32, captured: u32) -> Target {
-    let mut film = picture(1, date, captured);
-    film.media.as_mut().unwrap().kind = MediaKind::Video;
-    let target = Target::Version(film.key());
-    world.record(who, Scope::Main, Body::Version(film));
+/// Media of this kind in a version of message 1.
+fn save_kind(world: &mut World, who: usize, date: u32, captured: u32, kind: MediaKind) -> Target {
+    let mut version = picture(1, date, captured);
+    version.media.as_mut().unwrap().kind = kind;
+    let target = Target::Version(version.key());
+    world.record(who, Scope::Main, Body::Version(version));
     world.upload(who, target.clone(), vec![date as u8; 12], false);
     target
+}
+
+fn save_film(world: &mut World, who: usize, date: u32, captured: u32) -> Target {
+    save_kind(world, who, date, captured, MediaKind::Video)
+}
+
+/// The same in its copy.
+fn save_copy_of(world: &mut World, who: usize, captured: u32, kind: MediaKind) -> Target {
+    let Body::Copy(mut copied) = copy(1, captured, "words") else { unreachable!() };
+    copied.content.media = picture(1, 1, captured).media;
+    copied.content.media.as_mut().unwrap().kind = kind;
+    world.record(who, Scope::Main, Body::Copy(copied));
+    world.upload(who, Target::Copy(key(1)), vec![7; 12], false);
+    Target::Copy(key(1))
 }
 
 fn erase_photos(world: &mut World, who: usize) {
@@ -437,12 +451,7 @@ fn media_of_another_kind_stays() {
         let now = seconds(&world);
         let first = save(&mut world, a, 1, now);
         let film = if in_the_copy {
-            let Body::Copy(mut film) = copy(1, now + 60, "a film") else { unreachable!() };
-            film.content.media = picture(1, 1, now).media;
-            film.content.media.as_mut().unwrap().kind = MediaKind::Video;
-            world.record(a, Scope::Main, Body::Copy(film));
-            world.upload(a, Target::Copy(key(1)), vec![7; 12], false);
-            Target::Copy(key(1))
+            save_copy_of(&mut world, a, now + 60, MediaKind::Video)
         } else {
             save_film(&mut world, a, 2, now + 60)
         };
@@ -461,6 +470,76 @@ fn media_of_another_kind_stays() {
         assert!(is_on_the_server(&world, &film));
         world.check(&[a, b]);
     }
+}
+
+/// The same if it is the copy that has media of the erased kind.
+#[test]
+fn the_copy_has_media_of_another_kind() {
+    for (erased, kept) in [(MediaKind::Photo, MediaKind::Video), (MediaKind::Video, MediaKind::Photo)] {
+        for wait in [HOUR, 9 * DAY] {
+            let mut world = World::new();
+            let a = world.first();
+            let b = world.connect(a);
+            let now = seconds(&world);
+            let other = save_kind(&mut world, b, 1, now, kept);
+            let copied = save_copy_of(&mut world, a, now + 60, erased);
+            let later = save_kind(&mut world, a, 2, now + 120, kept);
+            world.settle();
+            world.pass(HOUR);
+            let until = Some(seconds(&world));
+            let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![erased], until };
+            world.record(a, Scope::Main, Body::EraseMedia(erase));
+            world.pass(wait);
+            // A new one, and one that starts again.
+            let c = world.connect(a);
+            world.restart(b);
+            world.pass(9 * DAY);
+            for who in [a, b, c] {
+                let there = [&other, &copied, &later]
+                    .map(|target| world.state(who, Scope::Main).file_of(target).is_some());
+                assert_eq!(there, [true, false, true]);
+                assert!(who == c || media(&world, who, &other) == SHOWN && media(&world, who, &later) == SHOWN);
+            }
+            assert!(is_on_the_server(&world, &other) && is_on_the_server(&world, &later));
+            world.check(&[a, b, c]);
+        }
+    }
+}
+
+/// Nothing of another kind was saved before the copy: all devices are told, and it is the same after a week.
+#[test]
+fn a_copy_erased_by_its_kind() {
+    let mut world = World::new();
+    let a = world.first();
+    let (b, c) = (world.connect(a), world.connect(a));
+    let now = seconds(&world);
+    let first = save(&mut world, a, 1, now);
+    let copied = save_copy_of(&mut world, a, now + 60, MediaKind::Photo);
+    world.settle();
+    world.pass(HOUR);
+    world.phones[c].online = false;
+    erase_photos(&mut world, a);
+    // It was off, and its film was saved after them.
+    let film = save_film(&mut world, c, 3, now + 90);
+    world.pass(HOUR);
+    assert_eq!([&first, &copied].map(|target| media(&world, b, target)), [KEPT, KEPT]);
+    // Whoever has the file as well does not upload it any more.
+    let files = world.server.blobs.len();
+    world.upload(b, copied.clone(), vec![8; 30], true);
+    world.settle();
+    assert_eq!(world.server.blobs.len(), files);
+    world.phones[c].online = true;
+    world.must(c, Command::Listen(true));
+    world.pass(HOUR);
+    for who in [b, c] {
+        assert_eq!([&first, &copied, &film].map(|target| media(&world, who, target)), [KEPT, KEPT, SHOWN]);
+    }
+    world.pass(9 * DAY);
+    for who in [a, b, c] {
+        assert_eq!([&first, &copied, &film].map(|target| media(&world, who, target)), [GONE, GONE, SHOWN]);
+    }
+    assert!(is_on_the_server(&world, &film));
+    world.check(&[a, b, c]);
 }
 
 /// Once the film is erased as well, nothing keeps the devices from being told of the photo behind it.
@@ -577,33 +656,38 @@ fn a_kind_erased_by_a_device_that_is_removed() {
 /// What has been deleted for good is not kept for another week when a state is made anew.
 #[test]
 fn a_kind_deleted_for_good_long_ago() {
-    let mut world = World::new();
-    let a = world.first();
-    let (b, c) = (world.connect(a), world.connect(a));
-    let now = seconds(&world);
-    let photo = save(&mut world, a, 1, now);
-    world.settle();
-    world.pass(HOUR);
-    let until = Some(seconds(&world));
-    let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
-    world.record(a, Scope::Main, Body::EraseMedia(erase));
-    world.settle();
-    assert_eq!(media(&world, b, &photo), KEPT);
-    world.pass(8 * DAY);
-    assert_eq!(media(&world, b, &photo), GONE);
-    let since = Some(world.now);
-    world.pass(HOUR);
-    world.copy(c, 7, "words");
-    world.settle();
-    world.pass(HOUR);
-    let device = world.phones[c].engine.id();
-    world.must(a, Command::Revoke(Revoke { device, ended: false, since }));
-    world.settle();
-    for who in [a, b] {
-        assert!(!world.phones[who].view.shown.copies.contains_key(&(Scope::Main, key(7))));
-        assert!(world.phones[who].engine.hidden.is_empty());
+    for copied in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let (b, c) = (world.connect(a), world.connect(a));
+        let now = seconds(&world);
+        let photo = match copied {
+            true => save_copy_of(&mut world, a, now, MediaKind::Photo),
+            false => save(&mut world, a, 1, now),
+        };
+        world.settle();
+        world.pass(HOUR);
+        let until = Some(seconds(&world));
+        let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
+        world.record(a, Scope::Main, Body::EraseMedia(erase));
+        world.settle();
+        assert_eq!(media(&world, b, &photo), KEPT);
+        world.pass(8 * DAY);
+        assert_eq!(media(&world, b, &photo), GONE);
+        let since = Some(world.now);
+        world.pass(HOUR);
+        world.copy(c, 7, "words");
+        world.settle();
+        world.pass(HOUR);
+        let device = world.phones[c].engine.id();
+        world.must(a, Command::Revoke(Revoke { device, ended: false, since }));
+        world.settle();
+        for who in [a, b] {
+            assert!(!world.phones[who].view.shown.copies.contains_key(&(Scope::Main, key(7))));
+            assert!(world.phones[who].engine.hidden.is_empty());
+        }
+        world.check(&[a, b]);
     }
-    world.check(&[a, b]);
 }
 
 /// A long list goes in pieces, each with the time.

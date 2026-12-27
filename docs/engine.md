@@ -221,10 +221,9 @@ versions in `EraseVersions`; and an erased message does not come back, even if a
 when it was erased: `until` is now, in seconds, by the same clock as `captured`. For `ids` the engine takes no later
 time than its own. Of the messages in `ids` it erases the media of what was saved **not later than that** (`captured <=
 until`, of each version and of the copy); what is saved later keeps its media. `kinds` has nothing to do with `ids`:
-with `kinds`, `until` also covers media of these kinds in the whole chat, in versions too, and media of other kinds in
-other versions stays. Only if the copy has such media, all media of its message goes that was saved by `until`. Without
-`until` all media of the messages in `ids` is erased, also what is saved later. So was
-everything erased before there were times, and it stays so.
+with `kinds`, `until` also covers media of these kinds in the whole chat, of copies and versions. Media of other kinds
+stays, also in the same message. Without `until` all media of the messages in `ids` is erased, also what is saved later.
+So was everything erased before there were times, and it stays so.
 
 - Pass the whole list in one record: the engine cuts it, and every piece keeps `until`.
 - **`ids` takes the films with the photos.** So if the user erases media of one kind only, name in `ids` no message of
@@ -288,9 +287,9 @@ The engine does not say that there was another, nor does it keep that. So before
   `Merged` a week later, by itself. `Returned` gives back all that is hidden up to its `until`; if an earlier erasure
   still counts, `Erased` or `Merged` with that `until` follows in the same output.
 - `Returned` with `EraseMedia` may come without any device being disconnected. Media of a kind that was erased in the whole
-  chat goes by the versions of a message: if such a version is erased itself, or turns out to have been saved earlier, or
-  another device had saved a film before it, less is erased than was told. What still is follows in the same output, so
-  handle the events in their order.
+  chat goes by the copy and the versions of a message: if one with such media is erased itself, or turns out to have been
+  saved earlier, or another device had saved a film before it, less is erased than was told. What still is follows in the
+  same output, so handle the events in their order.
 - What the user erases on this very device is deleted at once: do so when you pass the record. `Merged` comes for it
   directly, also for what other devices had erased there before.
 - **Do not promise more than that.** On this device it is gone at once. On the others it disappears as soon as they are
@@ -574,10 +573,10 @@ by that one: if it gives it something wrong, only the new one stops.
   version several devices have saved the earliest time counts, so one right clock is enough. A copy or version dated more than
   a day ahead waits, and an erasure dated more than 5 minutes ahead erases at first only what is there.
 - `EraseMedia` speaks of all media of a message up to a moment. So if the photos of a chat are erased by `kinds`, and a
-  message had a film before a version with a photo, other devices are not told of that photo, or the film would go too.
-  Its file leaves the server, and `Show` does not bring it, but a device that has it goes on showing it.
-- With `KeepCopies`, media of versions too old for the snapshots that was erased by `kinds`, not by `ids`, may be shown
-  again on other devices if a device is disconnected within a week after. Erase it again.
+  message had a film before a copy or version with a photo, other devices are not told of that photo, or the film would
+  go too. Its file leaves the server, and `Show` does not bring it, but a device that has it goes on showing it.
+- With `KeepCopies`, media too old for the snapshots that was erased by `kinds`, not by `ids`, may be shown again on other
+  devices if a device is disconnected within a week after. Erase it again.
 - If one device erases versions up to a moment (`until`), and another one then erases their message and is disconnected
   with `since`, one of the devices may show these versions again and the others not. Erase them again.
 - With `KeepCopies`, a version whose media was erased leaves the snapshots in time. If a device that was off all the while
@@ -585,6 +584,10 @@ by that one: if it gives it something wrong, only the new one stops.
   version, not only its media.
 - A device with a core from before there were times takes every `EraseMedia` with `ids` for one without a time, and so
   does whoever starts from its snapshot. Update all devices.
+- For a core before this rule about kinds, a photo in the copy takes the films of the message with it. Such a device hides
+  them and deletes its own a week later, and its update does not bring them back; nor does whoever starts from its
+  snapshot show them. If it is the one that erases, they leave the server too. Update all devices before erasing by
+  `kinds`.
 - What a newer core writes and an older one does not know, such as a setting added later, the older one keeps, passes on
   in its own snapshots, and reads after its update. Until then `Cleanup` does nothing there, and the setting has no effect.
 - If another device erases media up to a moment far ahead and is never disconnected, the devices may differ until then:

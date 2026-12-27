@@ -789,7 +789,7 @@ impl World {
             state.file_of(target).is_none() && !state.lacks(&Slot::Files(target.clone())) && !told
         };
         let times: BTreeMap<_, _> = view.shown.times().collect();
-        view.shown.files.retain(|key, _| !matches!(key.1, Target::Version(_)) || !untold(key, times[key]));
+        view.shown.files.retain(|key, _| !untold(key, times[key]));
         let (view, seen, settings) = (&view.shown, &view.seen, &view.settings);
         assert_eq!(*settings, fresh.settings);
         assert_eq!(*seen, fresh.seen);
