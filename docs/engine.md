@@ -598,6 +598,9 @@ by that one: if it gives it something wrong, only the new one stops.
   `kinds`.
 - With `again: true` an older core takes the old file off the server before it uploads the new one, also from other
   messages with the same file, as this one does if the new one is smaller. If the upload fails, neither is there.
+- If a device with an older core evicts a file within a week after it has replaced another one, that other one counts
+  again on all devices: `File` tells of it, and it stays on the server until it is evicted too. An `Evict` from this core
+  names both, and older ones follow it.
 - What a newer core writes and an older one does not know, such as a setting added later, the older one keeps, passes on
   in its own snapshots, and reads after its update. Until then `Cleanup` does nothing there, and the setting has no effect.
 - If another device erases media up to a moment far ahead and is never disconnected, the devices may differ until then:
