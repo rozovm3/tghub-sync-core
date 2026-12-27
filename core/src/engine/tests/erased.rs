@@ -406,35 +406,119 @@ fn a_kind_of_media_erased_in_the_whole_chat() {
     world.check(&[a, b]);
 }
 
+/// A film as the media of a version of message 1.
+fn save_film(world: &mut World, who: usize, date: u32, captured: u32) -> Target {
+    let mut film = picture(1, date, captured);
+    film.media.as_mut().unwrap().kind = MediaKind::Video;
+    let target = Target::Version(film.key());
+    world.record(who, Scope::Main, Body::Version(film));
+    world.upload(who, target.clone(), vec![date as u8; 12], false);
+    target
+}
+
+fn erase_photos(world: &mut World, who: usize) {
+    let until = Some(seconds(world));
+    let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
+    world.record(who, Scope::Main, Body::EraseMedia(erase));
+}
+
+fn is_on_the_server(world: &World, target: &Target) -> bool {
+    let file = world.phones[0].engine.states[0].file_of(target).map(|(file, _)| file.blob);
+    file.is_some_and(|blob| world.server.blobs.contains_key(&blob))
+}
+
+/// Whoever erases the photos of a chat keeps the films, also those of a message that has both.
+#[test]
+fn media_of_another_kind_stays() {
+    for in_the_copy in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let b = world.connect(a);
+        let now = seconds(&world);
+        let first = save(&mut world, a, 1, now);
+        let film = if in_the_copy {
+            let Body::Copy(mut film) = copy(1, now + 60, "a film") else { unreachable!() };
+            film.content.media = picture(1, 1, now).media;
+            film.content.media.as_mut().unwrap().kind = MediaKind::Video;
+            world.record(a, Scope::Main, Body::Copy(film));
+            world.upload(a, Target::Copy(key(1)), vec![7; 12], false);
+            Target::Copy(key(1))
+        } else {
+            save_film(&mut world, a, 2, now + 60)
+        };
+        let last = save(&mut world, a, 3, now + 120);
+        world.settle();
+        world.pass(HOUR);
+        erase_photos(&mut world, a);
+        world.settle();
+        // Only what was saved before the film can be told without it.
+        assert_eq!([&first, &film].map(|target| media(&world, b, target)), [KEPT, SHOWN]);
+        world.pass(9 * DAY);
+        assert_eq!([&first, &film].map(|target| media(&world, b, target)), [GONE, SHOWN]);
+        for who in [a, b] {
+            assert!(world.phones[who].engine.states[0].file_of(&last).is_none());
+        }
+        assert!(is_on_the_server(&world, &film));
+        world.check(&[a, b]);
+    }
+}
+
+/// Once the film is erased as well, nothing keeps the devices from being told of the photo behind it.
+#[test]
+fn a_photo_behind_a_film_that_is_erased() {
+    for whole_version in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let b = world.connect(a);
+        let now = seconds(&world);
+        let film = save_film(&mut world, a, 1, now);
+        let photo = save(&mut world, a, 2, now + 60);
+        world.settle();
+        world.pass(HOUR);
+        erase_photos(&mut world, a);
+        world.settle();
+        assert_eq!([&film, &photo].map(|target| media(&world, b, target)), [SHOWN, SHOWN]);
+        let body = if whole_version {
+            let keys = vec![picture(1, 1, now).key()];
+            Body::EraseVersions(EraseVersions { peer: PEER, keys, until: None })
+        } else {
+            erase_media(1, Some(now))
+        };
+        world.record(a, Scope::Main, body);
+        world.settle();
+        assert_eq!(media(&world, b, &photo), KEPT);
+        world.pass(9 * DAY);
+        assert_eq!([&film, &photo].map(|target| media(&world, b, target)), [GONE, GONE]);
+        world.check(&[a, b]);
+    }
+}
+
 /// By its kind media is erased because of a version. If that version is erased too, or was saved earlier than was known,
-/// less is erased, and every device hears of it.
+/// or if there was a film before it, less is erased, and every device hears of it.
 #[test]
 fn less_is_erased_than_was_told() {
-    for earlier in [false, true] {
+    for case in 0..3 {
         let mut world = World::new();
         let a = world.first();
         let (b, c) = (world.connect(a), world.connect(a));
         let now = seconds(&world);
-        if earlier {
-            // It has saved the photo first, and is off until later.
+        if case > 0 {
+            // It is off until later.
             world.phones[c].online = false;
-            world.record(c, Scope::Main, Body::Version(picture(1, 2, now - 60)));
         }
-        let mut video = picture(1, 1, now);
-        video.media.as_mut().unwrap().kind = MediaKind::Video;
-        let first = Target::Version(video.key());
-        world.record(a, Scope::Main, Body::Version(video));
-        world.upload(a, first.clone(), vec![5; 10], false);
-        let photo = save(&mut world, a, 2, now + 60);
+        match case {
+            1 => world.record(c, Scope::Main, Body::Version(picture(1, 2, now + 30))),
+            2 => drop(save_film(&mut world, c, 3, now + 30)),
+            _ => {}
+        }
+        let first = save(&mut world, a, 1, now);
+        let last = save(&mut world, a, 2, now + 60);
         world.settle();
         world.pass(HOUR);
-        let until = Some(seconds(&world));
-        let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until };
-        world.record(a, Scope::Main, Body::EraseMedia(erase));
+        erase_photos(&mut world, a);
         world.settle();
-        // Of one message all that was saved by then is erased.
-        assert_eq!([&first, &photo].map(|target| media(&world, b, target)), [KEPT, KEPT]);
-        if earlier {
+        assert_eq!([&first, &last].map(|target| media(&world, b, target)), [KEPT, KEPT]);
+        if case > 0 {
             world.phones[c].online = true;
             world.must(c, Command::Listen(true));
         } else {
@@ -442,10 +526,14 @@ fn less_is_erased_than_was_told() {
             world.record(c, Scope::Main, Body::EraseVersions(EraseVersions { peer: PEER, keys, until: None }));
         }
         world.settle();
-        assert_eq!([a, b, c].map(|who| media(&world, who, &first)), [SHOWN; 3]);
-        assert!([a, b, c].iter().all(|who| !media(&world, *who, &photo).0));
-        world.pass(8 * DAY);
-        assert_eq!([a, b, c].map(|who| media(&world, who, &photo)), [GONE; 3]);
+        assert!(world.phones[b].events.iter().any(|event| matches!(event, Event::Returned(_))));
+        let film = Target::Version(picture(1, 3, now).key());
+        assert_eq!([a, b, c].map(|who| media(&world, who, &film).0), [case == 2; 3]);
+        assert!([a, b, c].iter().all(|who| !media(&world, *who, &first).0));
+        world.pass(9 * DAY);
+        assert_eq!([a, b, c].map(|who| media(&world, who, &first)), [GONE; 3]);
+        assert_eq!([a, b, c].map(|who| media(&world, who, &film).0), [case == 2; 3]);
+        assert!(case != 2 || is_on_the_server(&world, &film));
         world.check(&[a, b, c]);
     }
 }

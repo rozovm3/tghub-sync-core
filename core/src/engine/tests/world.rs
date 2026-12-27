@@ -782,6 +782,14 @@ impl World {
         let known = &fresh.shown.versions;
         view.shown.versions.retain(|key, version| known.contains_key(key) || version.captured >= left_out);
         view.shown.drop_files();
+        // Of a photo erased by its kind nobody is told if there was a film before it, so a client may still have it.
+        let untold = |(scope, target): &(Scope, Target), captured: u32| {
+            let state = self.state(who, *scope);
+            let told = state.media_erased(target.message()).is_some_and(|until| captured <= until);
+            state.file_of(target).is_none() && !state.lacks(&Slot::Files(target.clone())) && !told
+        };
+        let times: BTreeMap<_, _> = view.shown.times().collect();
+        view.shown.files.retain(|key, _| !matches!(key.1, Target::Version(_)) || !untold(key, times[key]));
         let (view, seen, settings) = (&view.shown, &view.seen, &view.settings);
         assert_eq!(*settings, fresh.settings);
         assert_eq!(*seen, fresh.seen);

@@ -365,6 +365,37 @@ fn media_saved_after_its_erasure_stays() {
     assert_eq!(media_left(&[kinds(vec![])]), [true; 3]);
 }
 
+/// The photos of the chat are erased. If the copy turns out to be a film saved before, the later version is not told.
+#[test]
+fn a_film_in_the_copy() {
+    let media = Some(photo(MediaKind::Photo));
+    let version = Version { message: key(1), date: 10, captured: 300, text: text("old"), media };
+    let erase = EraseMedia { peer: PEER, ids: vec![], kinds: vec![MediaKind::Photo], until: Some(400) };
+    let copied = |media| Copy {
+        key: key(1),
+        captured: 100,
+        flags: flags::DELETED,
+        content: Content { media, ..content("") },
+    };
+    let film = Body::Copy(copied(Some(photo(MediaKind::Video))));
+    // A fuller copy may be known without the film, so its kind comes apart.
+    let kinds = Entry::Kinds(Kinds { key: key(1), kinds: vec![MediaKind::Video] });
+    for (first, entry) in [(None, Entry::Record(film)), (Some(copied(None)), kinds)] {
+        let mut state = State::default();
+        for body in [Body::Version(version.clone()), Body::EraseMedia(erase.clone())] {
+            state.apply(id(1), body, NOW);
+        }
+        if let Some(copy) = first {
+            state.apply(id(1), Body::Copy(copy), NOW);
+        }
+        assert_eq!(state.media_erased(&key(1)), Some(300));
+        state.take_touched();
+        state.join(entry, NOW);
+        assert_eq!(state.media_erased(&key(1)), None);
+        assert!(state.take_touched().contains(&Slot::DeadMedia(key(1))));
+    }
+}
+
 /// A device that was off has saved the same version later than the others, or has only its file.
 #[test]
 fn erased_media_is_not_brought_back() {

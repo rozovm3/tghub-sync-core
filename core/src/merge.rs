@@ -643,6 +643,7 @@ impl State {
         if self.dead.contains(&copy.key) {
             return;
         }
+        let (key, before) = (copy.key, self.media_erased(&copy.key));
         let kind = copy.content.media.as_ref().map(|media| media.kind);
         match self.items.get_mut(&copy.key) {
             None => {
@@ -665,7 +666,8 @@ impl State {
                 }
             }
         }
-        self.settle(copy.key);
+        self.settle(key);
+        self.media_changed(key, before);
     }
 
     /// Applies the erasures by time to a joined item.
@@ -717,16 +719,10 @@ impl State {
         self.media_changed(key.message, before);
     }
 
-    /// `before`: what [`State::media_erased`] said. A version may have changed that.
+    /// `before`: what [`State::media_erased`] said. A version or the copy may have changed that.
     fn media_changed(&mut self, message: MsgKey, before: Option<u32>) {
-        let now = self.media_erased(&message);
-        if now != before {
+        if self.media_erased(&message) != before {
             self.touched.insert(Slot::DeadMedia(message));
-        }
-        if now < before {
-            // What is not erased any more is to be told again.
-            let files = self.targets_of(message).into_iter().filter(|target| self.files.contains_key(target));
-            self.touched.extend(files.map(Slot::Files).collect::<Vec<_>>());
         }
     }
 
@@ -892,6 +888,7 @@ impl State {
                 self.admit(Claim { author, through, record: body }, now);
             }
             Entry::Kinds(Kinds { key, kinds }) => {
+                let erased = self.media_erased(&key);
                 if let Some(item) = self.items.get_mut(&key) {
                     let before = item.kinds.len();
                     item.kinds.extend(kinds);
@@ -899,6 +896,7 @@ impl State {
                         self.touched.insert(Slot::Item(key));
                     }
                     self.settle(key);
+                    self.media_changed(key, erased);
                 }
             }
             Entry::Dated(Dated { author, at }) => self.date(author, at),
@@ -1145,19 +1143,30 @@ impl State {
         self.dead_media.get(key).copied().max(self.erased_by_kind(key))
     }
 
-    /// The same because of its versions, if their kind of media is erased in the whole chat: up to the last of these.
-    /// That follows from the versions there are, and a version may be erased before others hear of it. So it is not
-    /// remembered: then the devices would differ.
+    /// The same because of its versions, if their kind of media is erased in the whole chat: up to the last of these
+    /// before which nothing of another kind was saved, since that is to stay. It follows from the versions there are, and
+    /// one may be erased before others hear of it. So it is not remembered: then the devices would differ.
     fn erased_by_kind(&self, message: &MsgKey) -> Option<u32> {
         if self.media_erased_until.is_empty() {
             return None;
         }
-        let erased = |version: &&Version| {
-            let kind = version.media.as_ref().map(|media| (message.peer, media.kind));
-            let until = kind.and_then(|kind| self.media_erased_until.get(&kind));
-            reaches(until, version.captured, message.date)
-        };
-        self.versions(*message).filter(erased).map(|version| version.captured).max()
+        let known = self.dead_media.get(message);
+        // If the kind of the copy is erased, that is known, see `settle`.
+        let copy = self.items.get(message).filter(|item| !item.kinds.is_empty()).map(|item| item.captured);
+        let versions = self.versions(*message).filter(|version| version.media.is_some());
+        let (gone, stay): (Vec<_>, Vec<_>) = versions.partition(|version| self.has_erased_kind(version));
+        let stay = stay.iter().map(|version| version.captured).chain(copy);
+        let first = stay.filter(|captured| known.is_none_or(|known| captured > known)).min();
+        let gone = gone.iter().map(|version| version.captured);
+        gone.filter(|captured| first.is_none_or(|first| *captured < first)).max()
+    }
+
+    /// Whether the media of this version is of a kind erased in the whole chat later.
+    fn has_erased_kind(&self, version: &Version) -> bool {
+        let message = version.message;
+        let kind = version.media.as_ref().map(|media| (message.peer, media.kind));
+        let until = kind.and_then(|kind| self.media_erased_until.get(&kind));
+        reaches(until, version.captured, message.date)
     }
 
     /// The messages of which [`State::media_erased`] says more than their own slot holds.
@@ -1167,8 +1176,14 @@ impl State {
         messages.into_iter().filter(more).map(Slot::DeadMedia)
     }
 
-    /// Whether the file is not to be shown, for ever or only as long as the versions are as they are.
+    /// Whether the file is not to be shown, for ever or only as long as the versions are as they are. Of a version that
+    /// is so also if media of another kind was saved before it: then no event can say it.
     fn has_erased_file(&self, target: &Target) -> bool {
+        if let Target::Version(key) = target
+            && self.versions.get(key).is_some_and(|version| self.has_erased_kind(version))
+        {
+            return true;
+        }
         let until = self.media_erased(target.message());
         until.is_some_and(|until| self.captured(target).unwrap_or(ALWAYS) <= until)
     }
