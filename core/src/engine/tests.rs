@@ -2,6 +2,7 @@
 
 mod alone;
 mod erased;
+mod replaced;
 mod server;
 mod trust;
 mod world;
@@ -1617,7 +1618,8 @@ fn chaos(seed: u64, steps: usize, page: usize, media_erased: bool) {
             }
             9 => {
                 if world.phones[who].view.shown.copies.contains_key(&(Scope::Main, key(id))) {
-                    world.upload(who, Target::Copy(key(id)), media(id as usize), step % 2 == 0);
+                    let size = id as usize + world.dice(2) as usize;
+                    world.upload(who, Target::Copy(key(id)), media(size), step % 2 == 0);
                 }
             }
             10 => world.phones[who].online = !world.phones[who].online,
@@ -1659,6 +1661,16 @@ fn chaos(seed: u64, steps: usize, page: usize, media_erased: bool) {
     world.settle_for(MINUTE);
     assert!(others.iter().all(|who| !world.phones[*who].engine.must_rebuild()));
     world.check(&others);
+    // What counts as stored is there, whatever was replaced, or somebody was asked for it: the clients here do not
+    // answer that.
+    let mut lost = world.phones[a].engine.stored_blobs();
+    lost.retain(|blob| !world.server.blobs.contains_key(blob));
+    for event in others.iter().flat_map(|who| &world.phones[*who].events) {
+        if let Event::Missing(Merged { body: Body::File(file), .. }) = event {
+            lost.remove(&file.blob);
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
 }
 
 fn chaos_of(seeds: core::ops::Range<u64>, page: usize, media_erased: bool) {

@@ -253,7 +253,7 @@ come with the longer term. Say so beside the setting. To make room at once there
 | `EraseVersions` | delete these versions for good |
 | `Seen` | put it in place of the mark, also if it is lower: what a stolen device had marked may go back; it must never cause a request to Telegram |
 | `File` | the file of this message is on the server and can be fetched |
-| `Evict` | the files with these ids are not on the server any more; keep your own |
+| `Evict` | the files with these ids are not on the server any more; keep your own. Compare the ids: it may be the file that another one has replaced a week ago |
 
 `EraseMedia` always comes with empty `kinds`: `until` is about the messages in `ids`, never about the whole chat. It comes
 after the copies and versions of the same output, because `captured` may just have become earlier: another device had
@@ -473,6 +473,11 @@ encrypts them and sends them. Until `Uploaded` or `FileFailed` the file must sta
 restart. Neither of them comes if there is nothing left to do: the file is there already, or was removed from the server
 on purpose, or its message or its media has been erased. A file for which there is no room does not hold up smaller ones.
 
+With `again: true` a file takes the place of the one that is there. The old one stays until the new one has come, and if
+that never happens, for good. Then it is kept for another week, as the new one may be taken back with its device. So for
+a while both need room. If there is none, `NoRoom` comes, the old one stays, and the new one is tried again every hour; to
+make room at once pass `Evict` for the old one. Only if the new one is smaller does the old one go before it.
+
 **Download.** Pass the `File` of the event in `Download`. `Part` brings pieces, in order: write each at `offset` of a
 temporary file. That file is complete only with `Downloaded`: only then has the whole been checked, so do not open it
 earlier. After a restart the engine reads back what it had and goes on, so keep the temporary file, and make sure that
@@ -590,6 +595,8 @@ by that one: if it gives it something wrong, only the new one stops.
   them and deletes its own a week later, and its update does not bring them back; nor does whoever starts from its
   snapshot show them. If it is the one that erases, they leave the server too. Update all devices before erasing by
   `kinds`.
+- With `again: true` an older core takes the old file off the server before it uploads the new one, also from other
+  messages with the same file, as this one does if the new one is smaller. If the upload fails, neither is there.
 - What a newer core writes and an older one does not know, such as a setting added later, the older one keeps, passes on
   in its own snapshots, and reads after its update. Until then `Cleanup` does nothing there, and the setting has no effect.
 - If another device erases media up to a moment far ahead and is never disconnected, the devices may differ until then:

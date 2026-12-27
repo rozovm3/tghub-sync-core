@@ -164,6 +164,11 @@ fn grouped<K: PartialEq, T>(items: impl Iterator<Item = (K, T)>) -> impl Iterato
     })
 }
 
+/// Of several files for the same message the one of the highest rank counts.
+pub(crate) fn rank(file: &File) -> (u64, Reverse<Id>) {
+    (file.size, Reverse(file.blob))
+}
+
 /// All copies of one message joined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -1234,7 +1239,7 @@ impl State {
         };
         let uploads = (present && !self.has_erased_file(target)).then(|| self.files.get(target)).flatten()?;
         let stored = |file: &File| !self.evicted.contains(&file.blob);
-        let best = uploads.values().max_by_key(|file| (stored(file), file.size, Reverse(file.blob)))?;
+        let best = uploads.values().max_by_key(|file| (stored(file), rank(file)))?;
         Some((best, stored(best)))
     }
 

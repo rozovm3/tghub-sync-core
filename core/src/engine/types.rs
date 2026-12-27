@@ -169,7 +169,7 @@ structure! {
         /// SHA-256 of the file. The file must not change until the upload is over.
         content: Hash,
         /// The user asks for it, or it is an answer to [`Event::Missing`]: upload it even if records say that it is
-        /// there or was evicted.
+        /// there or was evicted. What is there stays until then, unless it is larger.
         again: bool,
     }
 }

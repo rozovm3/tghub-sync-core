@@ -17,6 +17,7 @@ use crate::cbor::Malformed;
 use crate::chain::Hash;
 use crate::crypto::{Hasher, sha256};
 use crate::media::Place;
+use crate::merge::rank;
 use crate::record::{Body, Broken, Evict, File, Target};
 
 /// The most files [`Call::Keep`] may name.
@@ -95,6 +96,16 @@ fn piece(size: u64, index: u32) -> (u64, u32) {
     (offset, size.saturating_sub(offset).min(PART_SIZE as u64) as u32)
 }
 
+/// A number smaller than the other one, made of a random one: of two files of the same size that one counts. As it is
+/// if there are hardly any smaller ones left.
+fn below(mut blob: Id, other: &Id) -> Id {
+    if let Some(place) = other[..8].iter().position(|byte| *byte > 0) {
+        blob[..place].fill(0);
+        blob[place] %= other[place];
+    }
+    blob
+}
+
 fn is_last(size: u64, index: u32) -> bool {
     u64::from(index) + 1 >= parts(size)
 }
@@ -115,26 +126,36 @@ impl Engine {
         if state.is_moot(&Body::File(file.clone())) || state.has_erased_file(&target) {
             return Ok(());
         }
-        match state.file_of(&target).map(|(file, stored)| (file.blob, stored)) {
-            Some(_) if !again => return Ok(()),
-            Some((blob, true)) => {
-                self.write(at.now, scope, Body::Evict(Evict { blobs: [blob].into() }));
-                self.delete_blob(blob);
-            }
-            _ => {}
+        let there = state.file_of(&target);
+        if there.is_some() && !again {
+            return Ok(());
+        }
+        // It stays until the new one is there: that one may never come. Then all devices take the new one, and the old
+        // one leaves the server a week later, like all whose place another upload has taken.
+        let old = there.filter(|(_, stored)| *stored).map(|(old, _)| old.clone());
+        let wins = |file: &File| old.as_ref().is_none_or(|old| rank(file) > rank(old));
+        if let Some(old) = old.as_ref().filter(|old| old.size == size && !wins(&file)) {
+            file.blob = below(file.blob, &old.blob);
         }
         let same = |row: &UploadRow| row.target == target && row.scope == scope;
         let running = self.uploads.iter().find(|(_, upload)| upload.row.as_ref().is_some_and(same));
         if let Some((blob, running)) = running.map(|(blob, upload)| (*blob, upload.row.clone())) {
-            if running.is_some_and(|row| row.content == content && row.size == size) {
+            let same = running.is_some_and(|row| row.content == content && row.size == size);
+            if same && wins(&File { blob, ..file.clone() }) {
                 return Ok(());
             }
             self.drop_upload(blob);
         }
         // The same picture in another chat.
-        let known = self.states[scope as usize].stored_content(&content).filter(|known| known.size == size);
-        if let Some(blob) = known.map(|known| known.blob) {
-            file.blob = blob;
+        let known = self.states[scope as usize].stored_content(&content);
+        let known = known.filter(|known| known.size == size && wins(known)).map(|known| known.blob);
+        file.blob = known.unwrap_or(file.blob);
+        // The other way round a smaller one would never count.
+        if let Some(old) = old.as_ref().filter(|_| !wins(&file)) {
+            self.write(at.now, scope, Body::Evict(Evict { blobs: [old.blob].into() }));
+            self.delete_blob(old.blob);
+        }
+        if known.is_some() {
             self.write(at.now, scope, Body::File(file.clone()));
             self.event(Event::Uploaded(file));
             return Ok(());
@@ -150,9 +171,11 @@ impl Engine {
     pub(super) fn upload_anew(&mut self, at: &mut Moment) {
         while at.random.left.len() >= SPARE_RANDOM && self.started().is_ok() {
             let Some(UploadRow { scope, target, size, content }) = self.keyless.pop() else { return };
-            let there = self.states[scope as usize].file_of(&target).is_some_and(|(_, stored)| stored);
+            // What is there may be what it was to replace. A larger one has come since.
+            let larger = |(file, stored): (&File, bool)| stored && file.size > size;
+            let again = !self.states[scope as usize].file_of(&target).is_some_and(larger);
             // It is an error if this device has left the scope: then nobody waits for it.
-            let _ = self.upload(at, Upload { scope, target, size, content, again: !there });
+            let _ = self.upload(at, Upload { scope, target, size, content, again });
         }
     }
 

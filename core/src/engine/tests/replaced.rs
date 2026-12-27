@@ -1,0 +1,351 @@
+//! A file that takes the place of another one on the server.
+
+use super::world::*;
+use super::*;
+use crate::record::*;
+
+fn target() -> Target {
+    Target::Copy(key(1))
+}
+
+/// Two devices that know of the file one of them has uploaded.
+fn with_a_file() -> (World, usize, usize, File) {
+    let mut world = World::new();
+    let a = world.first();
+    let b = world.connect(a);
+    world.copy(a, 1, "photo");
+    world.upload(a, target(), vec![1; 100], false);
+    world.settle();
+    let first = file_at(&world, b);
+    (world, a, b, first)
+}
+
+/// What the client is shown as the file on the server.
+fn file_at(world: &World, who: usize) -> File {
+    let (file, stored) = world.phones[who].view.shown.files[&(Scope::Main, target())].clone();
+    assert!(stored);
+    file
+}
+
+fn on_the_server(world: &World, file: &File) -> bool {
+    world.server.blobs.contains_key(&file.blob)
+}
+
+/// How many there are, without snapshots.
+fn files(world: &World) -> usize {
+    world.server.blobs.values().filter(|blob| blob.key.is_some()).count()
+}
+
+fn can_be_had(world: &mut World, file: &File, data: &[u8]) {
+    let c = world.connect(0);
+    assert_eq!(file_at(world, c), *file);
+    world.must(c, Command::Download(Download { scope: Scope::Main, file: file.clone() }));
+    world.settle();
+    assert_eq!(world.phones[c].fetched.get(&target()).map(Vec::as_slice), Some(data));
+}
+
+/// Until the new file is there the old one can be had, and for good if the new one never comes.
+#[test]
+fn it_stays_until_the_new_one_is_there() {
+    for size in [100, 200] {
+        for trouble in 0..5 {
+            let (mut world, a, b, first) = with_a_file();
+            match trouble {
+                0 => world.must(b, Command::Uploads(false)),
+                1 => world.server.largest = 0,
+                _ => {}
+            }
+            world.upload(b, target(), vec![2; size], true);
+            match trouble {
+                // It has changed, or cannot be read.
+                2 => world.phones[b].media.get_mut(&target()).unwrap()[7] ^= 1,
+                3 => drop(world.phones[b].media.remove(&target())),
+                4 => world.must(b, Command::Cancel(target())),
+                _ => {}
+            }
+            world.pass(9 * DAY);
+            assert_eq!(file_at(&world, a), first, "{size} {trouble}");
+            can_be_had(&mut world, &first, &[1; 100]);
+            if trouble < 2 {
+                world.server.largest = u64::MAX;
+                world.must(b, Command::Uploads(true));
+                world.pass(2 * HOUR);
+                let second = file_at(&world, a);
+                assert!(second != first && file_at(&world, b) == second);
+                can_be_had(&mut world, &second, &vec![2; size]);
+            }
+            world.pass(9 * DAY);
+            assert_eq!(files(&world), 1, "{size} {trouble}");
+            world.check(&[a, b]);
+        }
+    }
+}
+
+/// Whatever each device takes for the file is on the server, at any moment.
+fn step_by_step(world: &mut World, devices: &[usize]) {
+    for round in 0.. {
+        assert!(round < 1000);
+        for who in devices {
+            assert!(on_the_server(world, &file_at(world, *who)), "{round} {who}");
+        }
+        let mut each =
+            devices.iter().flat_map(|who| (0..world.phones[*who].tasks.len()).map(|index| (*who, index)));
+        let Some((who, index)) = each.nth(round % 3).or_else(|| each.next()) else { return };
+        drop(each);
+        if !world.step(who, index) {
+            return;
+        }
+    }
+}
+
+/// Both had a better one: one of the two is left, and at no moment is there none.
+#[test]
+fn two_replace_it_at_once() {
+    for (one, other) in [(200, 150), (150, 200), (200, 200), (100, 100), (100, 200)] {
+        for first_offline in [false, true] {
+            let (mut world, a, b, first) = with_a_file();
+            world.phones[a].online = !first_offline;
+            world.upload(a, target(), vec![2; one], true);
+            world.upload(b, target(), vec![3; other], true);
+            step_by_step(&mut world, &[a, b]);
+            world.settle();
+            world.phones[a].online = true;
+            world.must(a, Command::Listen(true));
+            world.pass(HOUR);
+            let file = file_at(&world, a);
+            assert!(file != first && file_at(&world, b) == file && file.size == one.max(other) as u64);
+            let data = if file.content == crate::crypto::sha256(&vec![2; one]) { 2 } else { 3 };
+            can_be_had(&mut world, &file, &vec![data; one.max(other)]);
+            world.pass(9 * DAY);
+            assert_eq!(files(&world), 1);
+            world.check(&[a, b]);
+        }
+    }
+}
+
+/// The application dies after any number of steps, once with the store of the keys.
+#[test]
+fn a_start_in_between() {
+    for size in [100, 200] {
+        for steps in 0..12 {
+            for keys_lost in [false, true] {
+                let (mut world, a, b, first) = with_a_file();
+                world.upload(b, target(), vec![2; size], true);
+                for _ in 0..steps {
+                    let _ = (0..world.phones[b].tasks.len()).any(|index| world.step(b, index));
+                }
+                if keys_lost {
+                    world.phones[b].rows.retain(|key, _| key[0] != b'k');
+                }
+                world.restart(b);
+                step_by_step(&mut world, &[a, b]);
+                world.settle();
+                let second = file_at(&world, a);
+                assert!(second != first && second.size == size as u64, "{size} {steps} {keys_lost}");
+                can_be_had(&mut world, &second, &vec![2; size]);
+                world.pass(9 * DAY);
+                assert_eq!(files(&world), 1);
+                world.check(&[a, b]);
+            }
+        }
+    }
+}
+
+/// The message is erased while the new file is under way: neither is left.
+#[test]
+fn erased_in_between() {
+    for size in [100, 200] {
+        for media_only in [false, true] {
+            let (mut world, a, b, _) = with_a_file();
+            world.must(b, Command::Uploads(false));
+            world.upload(b, target(), vec![2; size], true);
+            let (ids, until) = (vec![at(1)], Some(seconds(&world)));
+            let body = match media_only {
+                true => Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds: vec![], until }),
+                false => Body::EraseMessages(EraseMessages { peer: PEER, ids, until: None }),
+            };
+            world.record(a, Scope::Main, body);
+            world.pass(HOUR);
+            world.must(b, Command::Uploads(true));
+            world.pass(9 * DAY);
+            world.must(a, Command::Cleanup(()));
+            world.pass(9 * DAY);
+            assert_eq!(files(&world), 0, "{size} {media_only}");
+            world.check(&[a, b]);
+        }
+    }
+}
+
+/// Another message has the same file: it keeps it.
+#[test]
+fn another_message_keeps_it() {
+    let (mut world, a, b, first) = with_a_file();
+    world.copy(a, 2, "the same photo");
+    world.upload(a, Target::Copy(key(2)), vec![1; 100], false);
+    world.settle();
+    world.upload(b, target(), vec![2; 200], true);
+    world.pass(20 * DAY);
+    assert_eq!(file_at(&world, a).size, 200);
+    let (other, stored) = world.phones[b].view.shown.files[&(Scope::Main, Target::Copy(key(2)))].clone();
+    assert!(stored && other.blob == first.blob && on_the_server(&world, &first));
+    world.check(&[a, b]);
+}
+
+/// The server has lost it: what is uploaded for that takes its place, though it is the same file.
+#[test]
+fn it_was_lost() {
+    for others in [false, true] {
+        let (mut world, a, b, first) = with_a_file();
+        if others {
+            world.copy(a, 2, "the same photo");
+            world.upload(a, Target::Copy(key(2)), vec![1; 100], false);
+            world.settle();
+        }
+        world.server.blobs.remove(&first.blob);
+        for id in 1..=1 + u32::from(others) {
+            world.upload(b, Target::Copy(key(id)), vec![1; 100], true);
+            // The client may say it twice.
+            world.upload(b, Target::Copy(key(id)), vec![1; 100], true);
+            world.settle();
+            let missing = world.phones[a].view.shown.files.values().filter(|file| !on_the_server(&world, &file.0));
+            assert_eq!(missing.count() as u32, u32::from(others) + 1 - id);
+        }
+        let second = file_at(&world, a);
+        assert!(second.blob != first.blob && second.content == first.content);
+        can_be_had(&mut world, &second, &[1; 100]);
+        world.pass(9 * DAY);
+        assert!(!on_the_server(&world, &first) && files(&world) <= 1 + usize::from(others));
+        assert!(world.phones[a].view.shown.files.values().all(|file| file.1 && on_the_server(&world, &file.0)));
+        world.check(&[a, b]);
+    }
+}
+
+/// Again and again the same one: the numbers do not run out.
+#[test]
+fn many_times() {
+    let (mut world, a, b, mut last) = with_a_file();
+    for _ in 0..200 {
+        world.upload(b, target(), vec![1; 100], true);
+        world.settle();
+        let file = file_at(&world, a);
+        assert!(file != last && on_the_server(&world, &file));
+        last = file;
+    }
+    world.pass(9 * DAY);
+    assert_eq!(files(&world), 1);
+    world.check(&[a, b]);
+}
+
+/// Another message has got the same file as it is to be, whichever of the two would count.
+#[test]
+fn the_same_as_another_one() {
+    for size in [100, 200] {
+        let (mut world, a, b, first) = with_a_file();
+        world.copy(a, 2, "another photo");
+        world.upload(a, Target::Copy(key(2)), vec![2; size], false);
+        world.settle();
+        world.upload(b, target(), vec![2; size], true);
+        step_by_step(&mut world, &[a, b]);
+        world.pass(9 * DAY);
+        let second = file_at(&world, a);
+        assert!(second.blob != first.blob && !on_the_server(&world, &first));
+        can_be_had(&mut world, &second, &vec![2; size]);
+        assert!(world.phones[a].view.shown.files.values().all(|file| file.1 && on_the_server(&world, &file.0)));
+        world.check(&[a, b]);
+    }
+}
+
+/// The device that has replaced it is disconnected, and what it did does not count: the old one is still there.
+#[test]
+fn taken_back() {
+    for size in [100, 200] {
+        let (mut world, a, b, first) = with_a_file();
+        world.pass(HOUR);
+        let since = Some(world.now);
+        world.pass(HOUR);
+        world.upload(b, target(), vec![2; size], true);
+        world.pass(5 * DAY);
+        assert!(file_at(&world, a) != first);
+        let device = world.phones[b].engine.id();
+        world.must(a, Command::Revoke(Revoke { device, ended: false, since }));
+        world.pass(9 * DAY);
+        assert_eq!(file_at(&world, a), first);
+        can_be_had(&mut world, &first, &[1; 100]);
+        world.check(&[a]);
+    }
+}
+
+/// There is no room for both, and the user makes some.
+#[test]
+fn room_for_one() {
+    let (mut world, a, b, first) = with_a_file();
+    world.server.largest = 0;
+    world.upload(b, target(), vec![2; 200], true);
+    world.settle_for(MINUTE);
+    assert!(world.warnings(b).contains(&Warning::NoRoom(api::Limit::Space)) && file_at(&world, a) == first);
+    world.server.largest = u64::MAX;
+    world.record(b, Scope::Main, Body::Evict(Evict { blobs: vec![first.blob] }));
+    // At once, not in an hour.
+    world.settle_for(MINUTE);
+    assert!(file_at(&world, a).size == 200 && files(&world) == 1);
+    world.check(&[a, b]);
+}
+
+fn uploads(world: &World, who: usize) -> Vec<Id> {
+    world.phones[who].engine.uploads.keys().copied().collect()
+}
+
+/// Said twice, an upload goes on. If another device has uploaded a file since, it begins again only if it would not
+/// count beside that one.
+#[test]
+fn said_twice() {
+    for dice in 0..8 {
+        let mut world = World::new();
+        (0..dice).for_each(|_| {
+            world.dice(2);
+        });
+        let a = world.first();
+        let b = world.connect(a);
+        world.copy(a, 1, "photo");
+        world.settle();
+        world.must(b, Command::Uploads(false));
+        world.upload(b, target(), vec![2; 100], false);
+        world.upload(a, target(), vec![1; 100], false);
+        world.settle();
+        world.upload(b, target(), vec![2; 100], true);
+        let begun = uploads(&world, b);
+        world.upload(b, target(), vec![2; 100], true);
+        assert!(begun.len() == 1 && uploads(&world, b) == begun);
+        world.must(b, Command::Uploads(true));
+        world.settle();
+        assert_eq!(file_at(&world, a).blob, begun[0]);
+        world.check(&[a, b]);
+    }
+    // One that has been evicted is no measure.
+    let (mut world, a, b, first) = with_a_file();
+    world.record(a, Scope::Main, Body::Evict(Evict { blobs: vec![first.blob] }));
+    world.settle();
+    world.must(b, Command::Uploads(false));
+    world.upload(b, target(), vec![2; 50], true);
+    let begun = uploads(&world, b);
+    world.upload(b, target(), vec![2; 50], true);
+    assert_eq!(uploads(&world, b), begun);
+}
+
+/// A larger one has come before the smaller one could be uploaded, whose key is lost.
+#[test]
+fn a_larger_one_since() {
+    let (mut world, a, b, _) = with_a_file();
+    world.must(b, Command::Uploads(false));
+    world.phones[b].uploads = false;
+    world.upload(b, target(), vec![2; 150], true);
+    world.upload(a, target(), vec![3; 200], true);
+    world.settle();
+    let largest = file_at(&world, b);
+    world.phones[b].rows.retain(|key, _| key[0] != b'k');
+    world.restart(b);
+    world.must(b, Command::Uploads(true));
+    world.pass(9 * DAY);
+    assert!(largest.size == 200 && file_at(&world, a) == largest && on_the_server(&world, &largest));
+    world.check(&[a, b]);
+}
