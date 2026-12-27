@@ -471,7 +471,7 @@ are not affected by it.
 **Upload.** Take the SHA-256 of the file, piece by piece, and pass `Upload`. The engine asks for the pieces with `Read`,
 encrypts them and sends them. Until `Uploaded` or `FileFailed` the file must stay as it is. It is resumed after a
 restart. Neither of them comes if there is nothing left to do: the file is there already, or was removed from the server
-on purpose, or its message has been erased. A file for which there is no room does not hold up smaller ones.
+on purpose, or its message or its media has been erased. A file for which there is no room does not hold up smaller ones.
 
 **Download.** Pass the `File` of the event in `Download`. `Part` brings pieces, in order: write each at `offset` of a
 temporary file. That file is complete only with `Downloaded`: only then has the whole been checked, so do not open it
@@ -575,6 +575,8 @@ by that one: if it gives it something wrong, only the new one stops.
 - `EraseMedia` speaks of all media of a message up to a moment. So if the photos of a chat are erased by `kinds`, and a
   message had a film before a copy or version with a photo, other devices are not told of that photo, or the film would
   go too. Its file leaves the server, and `Show` does not bring it, but a device that has it goes on showing it.
+  `Upload` does nothing for it; if the erasure no longer counts, because its device was disconnected, nothing says that
+  it can be passed again.
 - With `KeepCopies`, media too old for the snapshots that was erased by `kinds`, not by `ids`, may be shown again on other
   devices if a device is disconnected within a week after. Erase it again.
 - If one device erases versions up to a moment (`until`), and another one then erases their message and is disconnected

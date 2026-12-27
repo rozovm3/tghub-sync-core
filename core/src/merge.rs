@@ -1183,12 +1183,12 @@ impl State {
 
     /// Whether the file is not to be shown, for ever or only as long as the copy and the versions are as they are. That is
     /// so also if media of another kind was saved before it: then no event can say it.
-    fn has_erased_file(&self, target: &Target) -> bool {
+    pub(crate) fn has_erased_file(&self, target: &Target) -> bool {
         self.has_erased_kind(target) || self.is_told_erased(target)
     }
 
     /// Whether [`State::media_erased`] says it of the file.
-    pub(crate) fn is_told_erased(&self, target: &Target) -> bool {
+    fn is_told_erased(&self, target: &Target) -> bool {
         let until = self.media_erased(target.message());
         until.is_some_and(|until| self.captured(target).unwrap_or(ALWAYS) <= until)
     }

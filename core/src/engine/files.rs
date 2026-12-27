@@ -112,7 +112,7 @@ impl Engine {
             return Err(Error::Invalid);
         }
         let state = &self.states[scope as usize];
-        if state.is_moot(&Body::File(file.clone())) || state.is_told_erased(&target) {
+        if state.is_moot(&Body::File(file.clone())) || state.has_erased_file(&target) {
             return Ok(());
         }
         match state.file_of(&target).map(|(file, stored)| (file.blob, stored)) {

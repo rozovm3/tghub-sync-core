@@ -542,6 +542,34 @@ fn a_copy_erased_by_its_kind() {
     world.check(&[a, b, c]);
 }
 
+/// No device is told of a photo behind a film, so a client may pass it again. It is not uploaded, or it would come back
+/// to the server each time.
+#[test]
+fn a_photo_behind_a_film_is_not_uploaded_again() {
+    for in_the_copy in [false, true] {
+        let mut world = World::new();
+        let a = world.first();
+        let b = world.connect(a);
+        let now = seconds(&world);
+        save_film(&mut world, a, 1, now);
+        let photo = match in_the_copy {
+            true => save_copy_of(&mut world, a, now + 60, MediaKind::Photo),
+            false => save(&mut world, a, 2, now + 60),
+        };
+        world.settle();
+        world.pass(HOUR);
+        erase_photos(&mut world, a);
+        world.pass(9 * DAY);
+        let files = world.server.blobs.len();
+        for again in [false, true] {
+            world.upload(b, photo.clone(), vec![8; 30], again);
+            world.settle();
+            assert_eq!(world.server.blobs.len(), files);
+        }
+        world.check(&[a, b]);
+    }
+}
+
 /// Once the film is erased as well, nothing keeps the devices from being told of the photo behind it.
 #[test]
 fn a_photo_behind_a_film_that_is_erased() {
