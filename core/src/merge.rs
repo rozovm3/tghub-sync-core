@@ -1392,6 +1392,12 @@ impl State {
         Some(LogHead { seq: furthest.seq, hash: furthest.hash })
     }
 
+    /// All that is on the server for a message, whichever counts.
+    pub(crate) fn uploads_of(&self, target: &Target) -> impl Iterator<Item = &File> {
+        let uploads = self.files.get(target).into_iter().flat_map(BTreeMap::values);
+        uploads.filter(|file| !self.evicted.contains(&file.blob))
+    }
+
     /// These files and those whose place they have taken, if they are of no other use.
     pub(crate) fn with_replaced(&self, blobs: &[Id]) -> Vec<Id> {
         let surplus = self.surplus_blobs();

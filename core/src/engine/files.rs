@@ -134,8 +134,10 @@ impl Engine {
         // one leaves the server a week later, like all whose place another upload has taken.
         let old = there.filter(|(_, stored)| *stored).map(|(old, _)| old.clone());
         let wins = |file: &File| old.as_ref().is_none_or(|old| rank(file) > rank(old));
-        if let Some(old) = old.as_ref().filter(|old| old.size == size && !wins(&file)) {
-            file.blob = below(file.blob, &old.blob);
+        // Also those the old one has replaced: they count again without it.
+        let uploads: Vec<File> = state.uploads_of(&target).cloned().collect();
+        if let Some(least) = uploads.iter().filter(|file| file.size == size).map(|file| file.blob).min() {
+            file.blob = below(file.blob, &least);
         }
         let same = |row: &UploadRow| row.target == target && row.scope == scope;
         let running = self.uploads.iter().find(|(_, upload)| upload.row.as_ref().is_some_and(same));
@@ -150,10 +152,14 @@ impl Engine {
         let known = self.states[scope as usize].stored_content(&content);
         let known = known.filter(|known| known.size == size && wins(known)).map(|known| known.blob);
         file.blob = known.unwrap_or(file.blob);
-        // The other way round a smaller one would never count.
-        if let Some(old) = old.as_ref().filter(|_| !wins(&file)) {
-            self.write(at.now, scope, Body::Evict(Evict { blobs: [old.blob].into() }));
-            self.delete_blob(old.blob);
+        // The other way round a smaller one would never count. What another message uses stays there, but for the old one.
+        let surplus = self.states[scope as usize].surplus_blobs();
+        let goes = |other: &&File| old.as_ref() == Some(*other) || surplus.contains(&other.blob);
+        let larger = uploads.iter().filter(|other| rank(other) > rank(&file)).filter(goes);
+        let larger: Vec<Id> = larger.map(|other| other.blob).collect();
+        if !larger.is_empty() {
+            larger.iter().for_each(|blob| self.delete_blob(*blob));
+            self.write(at.now, scope, Body::Evict(Evict { blobs: larger }));
         }
         if known.is_some() {
             self.write(at.now, scope, Body::File(file.clone()));

@@ -223,13 +223,13 @@ fn it_was_lost() {
 /// Again and again the same one: the numbers do not run out.
 #[test]
 fn many_times() {
-    let (mut world, a, b, mut last) = with_a_file();
+    let (mut world, a, b, first) = with_a_file();
+    let mut seen = BTreeSet::from([first.blob]);
     for _ in 0..200 {
         world.upload(b, target(), vec![1; 100], true);
         world.settle();
         let file = file_at(&world, a);
-        assert!(file != last && on_the_server(&world, &file));
-        last = file;
+        assert!(seen.insert(file.blob) && on_the_server(&world, &file));
     }
     world.pass(9 * DAY);
     assert_eq!(files(&world), 1);
@@ -459,5 +459,95 @@ fn another_one_is_removed() {
     assert!(files(&world) == 2 && on_the_server(&world, &first));
     world.pass(9 * DAY);
     assert!(files(&world) == 1 && on_the_server(&world, &file_at(&world, b)));
+    world.check(&[a, b]);
+}
+
+/// Replaced more than once within the week: the last one counts, whatever the sizes are.
+#[test]
+fn replaced_twice() {
+    for sizes in [[200, 50], [200, 150], [100, 50], [50, 40], [50, 200], [200, 100], [200, 200]] {
+        let (mut world, a, b, _) = with_a_file();
+        for (index, size) in sizes.into_iter().enumerate() {
+            world.upload([a, b][index], target(), vec![index as u8 + 2; size], true);
+            world.settle();
+        }
+        let last = file_at(&world, a);
+        can_be_had(&mut world, &last, &vec![3; sizes[1]]);
+        world.pass(9 * DAY);
+        assert!(file_at(&world, b) == last && on_the_server(&world, &last) && files(&world) == 1, "{sizes:?}");
+        world.check(&[a, b]);
+    }
+}
+
+/// The server has lost the file, and perhaps also the one it had replaced. Whoever is asked has only the first, which
+/// is smaller. Another message may have that as well.
+#[test]
+fn lost_after_it_was_replaced() {
+    for dice in 0..12 {
+        for (shared, both) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut world = World::new();
+            (0..dice).for_each(|_| {
+                world.dice(2);
+            });
+            let a = world.first();
+            let b = world.connect(a);
+            for id in 1..=1 + u32::from(shared) {
+                world.copy(a, id, "photo");
+                world.upload(a, Target::Copy(key(id)), vec![1; 100], false);
+                world.settle();
+            }
+            let first = file_at(&world, a);
+            world.upload(b, target(), vec![2; 200], true);
+            world.settle();
+            let second = file_at(&world, a);
+            world.server.blobs.retain(|blob, _| *blob != second.blob && !(both && *blob == first.blob));
+            // As long as it cannot be uploaded, the one before is better than none.
+            world.must(a, Command::Uploads(false));
+            world.upload(a, target(), vec![1; 100], true);
+            world.settle();
+            assert!(file_at(&world, b) == first && on_the_server(&world, &first) != both);
+            world.must(a, Command::Uploads(true));
+            world.settle();
+            let last = file_at(&world, b);
+            assert!(last != first && on_the_server(&world, &last), "{dice} {shared} {both}");
+            world.pass(9 * DAY);
+            assert!(file_at(&world, a) == last && on_the_server(&world, &last));
+            assert_eq!(files(&world), 1 + usize::from(shared && !both));
+            world.check(&[a, b]);
+        }
+    }
+}
+
+/// Replaced by a larger one and then by a smaller one, but another message uses the first: it is not taken from that.
+#[test]
+fn replaced_twice_and_used_elsewhere() {
+    let (mut world, a, b, first) = with_a_file();
+    let other = Target::Copy(key(2));
+    world.copy(a, 2, "the same photo");
+    world.upload(a, other.clone(), vec![1; 100], false);
+    world.settle();
+    world.upload(b, target(), vec![2; 200], true);
+    world.settle();
+    world.upload(a, target(), vec![3; 50], true);
+    world.pass(9 * DAY);
+    assert!(file_at(&world, b) == first && on_the_server(&world, &first) && files(&world) == 1);
+    assert_eq!(world.state(b, Scope::Main).file_of(&other).unwrap().0.blob, first.blob);
+    world.check(&[a, b]);
+}
+
+/// Of a message that is not there itself nothing is evicted.
+#[test]
+fn only_the_file_is_known() {
+    let mut world = World::new();
+    let a = world.first();
+    let b = world.connect(a);
+    world.upload(a, target(), vec![1; 200], false);
+    world.settle();
+    world.upload(b, target(), vec![2; 100], true);
+    world.settle();
+    world.copy(a, 1, "photo");
+    world.pass(9 * DAY);
+    let file = file_at(&world, b);
+    assert!(file.size == 200 && on_the_server(&world, &file) && files(&world) == 1);
     world.check(&[a, b]);
 }
