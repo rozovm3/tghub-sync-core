@@ -551,3 +551,87 @@ fn only_the_file_is_known() {
     assert!(file.size == 200 && on_the_server(&world, &file) && files(&world) == 1);
     world.check(&[a, b]);
 }
+
+/// Looks once which files are missing, as each device does now and then, and answers with what it has.
+fn answers(world: &mut World, devices: &[usize]) {
+    let mut known: Vec<usize> = devices.iter().map(|who| world.phones[*who].events.len()).collect();
+    for who in devices {
+        world.phones[*who].online = true;
+        world.phones[*who].engine.meta.check_files = true;
+        world.must(*who, Command::Listen(true));
+    }
+    for _ in 0..4 {
+        world.settle();
+        for (who, known) in devices.iter().zip(&mut known) {
+            let events = world.phones[*who].events.split_off(*known);
+            let missing = |event: &Event| matches!(event, Event::Missing(_));
+            if events.iter().any(missing) {
+                let data = world.phones[*who].media[&target()].clone();
+                world.upload(*who, target(), data, true);
+            }
+            world.phones[*who].events.extend(events);
+            *known = world.phones[*who].events.len();
+        }
+    }
+}
+
+/// A file was replaced, and the server loses one of the two or both, within the week or after it. Whoever answers,
+/// first or later: what counts is there in the end, for a third device as well.
+fn lost(starts: u64) {
+    let mut start = 0;
+    for sizes in [[100, 200], [100, 100]] {
+        for lost in [[true, false], [false, true], [true, true]] {
+            for days in [1, 9] {
+                for order in [&[&[0][..]][..], &[&[1]], &[&[0], &[1]], &[&[1], &[0]], &[&[0, 1]]] {
+                    for _ in 0..starts {
+                        start += 1;
+                        let mut world = World::new();
+                        (0..start).for_each(|_| {
+                            world.dice(2);
+                        });
+                        let a = world.first();
+                        let b = world.connect(a);
+                        let c = world.connect(a);
+                        world.copy(a, 1, "photo");
+                        world.upload(a, target(), vec![1; sizes[0]], false);
+                        world.settle();
+                        let first = file_at(&world, a);
+                        world.upload(b, target(), vec![2; sizes[1]], true);
+                        world.settle();
+                        let second = file_at(&world, a);
+                        world.pass(days * DAY);
+                        for (file, _) in [first, second].iter().zip(lost).filter(|(_, lost)| *lost) {
+                            world.server.blobs.remove(&file.blob);
+                        }
+                        (world.phones[a].online, world.phones[b].online) = (false, false);
+                        for devices in order {
+                            answers(&mut world, devices);
+                            world.pass(9 * DAY);
+                            let file = file_at(&world, c);
+                            let about = std::format!("{sizes:?} {lost:?} {days} {order:?} {start}");
+                            assert!(on_the_server(&world, &file) && files(&world) == 1, "{about}");
+                            // The larger one, unless only the smaller one was offered at first.
+                            let larger = !lost[1] || order[0].contains(&1);
+                            assert_eq!(file.size == 200, larger && sizes[1] == 200, "{about}");
+                        }
+                        (world.phones[a].online, world.phones[b].online) = (true, true);
+                        world.pass(DAY);
+                        world.check(&[a, b, c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_or_both_are_lost() {
+    lost(1);
+}
+
+/// After changes to this: `cargo test lost_many_times -- --ignored`.
+#[test]
+#[ignore = "takes some minutes"]
+fn lost_many_times() {
+    lost(16);
+}

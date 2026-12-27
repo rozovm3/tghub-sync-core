@@ -599,6 +599,8 @@ by that one: if it gives it something wrong, only the new one stops.
   `kinds`.
 - With `again: true` an older core takes the old file off the server before it uploads the new one, also from other
   messages with the same file, as this one does if the new one is smaller. If the upload fails, neither is there.
+- If the server has lost a file, the first answer to `Missing` counts, also if that device has only a smaller one. Whoever
+  has the larger one but was off is not asked any more; `Upload` with `again: true` there puts it in place.
 - If a device with an older core evicts a file within a week after it has replaced another one, that other one counts
   again on all devices: `File` tells of it, and it stays on the server until it is evicted too. An `Evict` from this core
   names both, and older ones follow it.
