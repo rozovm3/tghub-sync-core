@@ -1530,6 +1530,15 @@ fn what_a_start_hands_out() {
 fn erase_or_save_media(world: &mut World, others: &[usize], versions: bool) {
     let who = others[world.dice(others.len() as u64) as usize];
     let (id, now) = (world.dice(4) as u32 + 1, seconds(world));
+    if world.dice(8) == 0 {
+        // Off the server by hand.
+        let files: Vec<_> = world.phones[who].view.shown.files.values().map(|(file, _)| file.blob).collect();
+        if !files.is_empty() {
+            let blobs = vec![files[world.dice(files.len() as u64) as usize]];
+            world.record(who, Scope::Main, Body::Evict(Evict { blobs }));
+        }
+        return;
+    }
     if world.dice(6) == 0 {
         // Of odd messages the copy has a video.
         let Body::Copy(mut copied) = copy(id, now, "words") else { unreachable!() };

@@ -476,7 +476,8 @@ on purpose, or its message or its media has been erased. A file for which there 
 With `again: true` a file takes the place of the one that is there. The old one stays until the new one has come, and if
 that never happens, for good. Then it is kept for another week, as the new one may be taken back with its device. So for
 a while both need room. If there is none, `NoRoom` comes, the old one stays, and the new one is tried again every hour; to
-make room at once pass `Evict` for the old one. Only if the new one is smaller does the old one go before it.
+make room at once pass `Evict` for the old one. Once the new one is there, an `Evict` for it takes the replaced ones of
+that message along. Only if the new one is smaller does the old one go before it.
 
 **Download.** Pass the `File` of the event in `Download`. `Part` brings pieces, in order: write each at `offset` of a
 temporary file. That file is complete only with `Downloaded`: only then has the whole been checked, so do not open it

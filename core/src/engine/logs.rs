@@ -147,7 +147,7 @@ pub(super) enum Contents {
 impl Engine {
     // ------------------------------------------------------------ from the client
 
-    pub(super) fn record(&mut self, now: u64, Merged { scope, body }: Merged) -> Result<(), Error> {
+    pub(super) fn record(&mut self, now: u64, Merged { scope, mut body }: Merged) -> Result<(), Error> {
         let id = self.id();
         match &self.chain {
             // A device whose chain has not come yet, or that has stopped, goes on saving.
@@ -166,14 +166,18 @@ impl Engine {
             return Err(Error::Invalid);
         }
         if removes(&body) {
-            let before = self.stored_blobs();
+            // Those it has replaced go with it, or they would count again.
+            if let Body::Evict(Evict { blobs }) = &mut body {
+                *blobs = self.states[scope as usize].with_replaced(blobs);
+            }
+            let before = self.needed_blobs();
             for body in self.by_the_clock(now, scope, body) {
                 for piece in split(body.clone()) {
                     self.write(now, scope, piece);
                 }
                 self.erased_by_user(scope, &body);
             }
-            let after = self.stored_blobs();
+            let after = self.needed_blobs();
             before.difference(&after).for_each(|blob| self.delete_blob(*blob));
             return Ok(());
         }

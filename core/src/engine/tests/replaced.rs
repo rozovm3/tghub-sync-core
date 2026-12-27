@@ -349,3 +349,57 @@ fn a_larger_one_since() {
     assert!(largest.size == 200 && file_at(&world, a) == largest && on_the_server(&world, &largest));
     world.check(&[a, b]);
 }
+
+/// What takes a file off the server takes along those it has replaced, but not from another message.
+#[test]
+fn removed_within_the_week() {
+    for removal in 0..4 {
+        for shared in [false, true] {
+            let (mut world, a, b, first) = with_a_file();
+            if shared {
+                world.copy(a, 2, "the same photo");
+                world.upload(a, Target::Copy(key(2)), vec![1; 100], false);
+                world.settle();
+            }
+            world.upload(b, target(), vec![2; 200], true);
+            world.settle();
+            let (ids, now) = (vec![at(1)], seconds(&world));
+            let body = match removal {
+                0 => Body::Evict(Evict { blobs: vec![file_at(&world, a).blob] }),
+                1 => Body::EraseMessages(EraseMessages { peer: PEER, ids, until: None }),
+                2 => Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds: vec![], until: Some(now) }),
+                _ => Body::EraseMedia(EraseMedia { peer: PEER, ids, kinds: vec![], until: None }),
+            };
+            world.record(a, Scope::Main, body);
+            world.settle();
+            assert_eq!(files(&world), usize::from(shared), "{removal}");
+            assert_eq!(on_the_server(&world, &first), shared);
+            world.pass(9 * DAY);
+            assert_eq!(files(&world), usize::from(shared), "{removal}");
+            world.check(&[a, b]);
+        }
+    }
+}
+
+/// A file has been evicted, and the one uploaded after it does not count any more: neither is there.
+#[test]
+fn the_evicted_one_comes_back() {
+    let (mut world, a, b, first) = with_a_file();
+    let c = world.connect(a);
+    world.record(a, Scope::Main, Body::Evict(Evict { blobs: vec![first.blob] }));
+    world.pass(26 * HOUR);
+    let since = Some(world.now);
+    world.pass(HOUR);
+    world.upload(c, target(), vec![2; 100], true);
+    world.pass(HOUR);
+    assert!(file_at(&world, a) == file_at(&world, b) && file_at(&world, b) != first);
+    let device = world.phones[c].engine.id();
+    world.must(a, Command::Revoke(Revoke { device, ended: false, since }));
+    world.pass(HOUR);
+    for who in [a, b] {
+        assert!(!world.phones[who].view.shown.files[&(Scope::Main, target())].1);
+    }
+    world.pass(9 * DAY);
+    assert_eq!(files(&world), 0);
+    world.check(&[a, b]);
+}

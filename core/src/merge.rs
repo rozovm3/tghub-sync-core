@@ -1394,6 +1394,23 @@ impl State {
         Some(LogHead { seq: furthest.seq, hash: furthest.hash })
     }
 
+    /// These files and those whose place they have taken, if they are of no other use.
+    pub(crate) fn with_replaced(&self, blobs: &[Id]) -> Vec<Id> {
+        let surplus = self.surplus_blobs();
+        let counts = |target: &Target| self.file_of(target).is_some_and(|(file, _)| blobs.contains(&file.blob));
+        let replaced = self.files.iter().filter(|(target, _)| counts(target));
+        let replaced = replaced.flat_map(|(_, uploads)| uploads.keys()).filter(|blob| surplus.contains(*blob));
+        let all: BTreeSet<Id> = replaced.chain(blobs).copied().collect();
+        all.into_iter().collect()
+    }
+
+    /// Files that were on the server for messages of which no file is there in the new state, though there was one.
+    pub(crate) fn no_longer_stored(&self, new: &State) -> Vec<Id> {
+        let went = |file: &&File| new.file_of(&file.target).is_some_and(|(_, stored)| !stored);
+        let went: BTreeSet<Id> = self.stored_files().filter(went).map(|file| file.blob).collect();
+        went.into_iter().collect()
+    }
+
     /// A file on the server with this SHA-256, to be named again rather than uploaded again.
     pub fn stored_content(&self, content: &[u8; 32]) -> Option<&File> {
         let files = self.files.iter().filter(|(_, uploads)| uploads.values().any(|file| file.content == *content));

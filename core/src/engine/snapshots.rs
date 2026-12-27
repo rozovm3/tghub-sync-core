@@ -10,7 +10,7 @@ use crate::api::{PartOf, Position, PutSnapshot};
 use crate::blob::{PART, TAG};
 use crate::chain::LogHead;
 use crate::envelope::{Header, Log};
-use crate::record::{Announcement, Body};
+use crate::record::{Announcement, Body, Evict};
 use crate::snapshot::{self, Opening, Pending, Place};
 
 /// Records and bytes after which a snapshot is worth its size.
@@ -536,6 +536,11 @@ impl Engine {
         self.keep_terms(now, &old[Scope::Main as usize]);
         for (scope, mut old) in Scope::ALL.into_iter().zip(old) {
             self.tell_gone(scope, &old, left_out, by);
+            // The state only names the one that was evicted before.
+            let went = old.no_longer_stored(&self.states[scope as usize]);
+            if !went.is_empty() {
+                self.event(Event::Merged(Merged { scope, body: Body::Evict(Evict { blobs: went }) }));
+            }
             let new = &mut self.states[scope as usize];
             // Every slot counts as changed: what has not come back is to be deleted from what is saved.
             new.touch(old.all_slots().chain(old.erased_by_kinds()).collect());
