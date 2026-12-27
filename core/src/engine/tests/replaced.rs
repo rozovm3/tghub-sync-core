@@ -403,3 +403,61 @@ fn the_evicted_one_comes_back() {
     assert_eq!(files(&world), 0);
     world.check(&[a, b]);
 }
+
+/// A file is evicted before the others have heard of it: they know all the same that there was one, and do not upload
+/// it again by themselves.
+#[test]
+fn evicted_before_it_was_told() {
+    // Another record is under way at different moments, so that this one has to wait.
+    for busy in 0..8 {
+        let mut world = World::new();
+        let a = world.first();
+        let b = world.connect(a);
+        world.copy(a, 1, "photo");
+        world.settle();
+        world.upload(b, target(), vec![1; 100], false);
+        let told = |world: &World| {
+            let mut queue = world.phones[b].engine.queue.values();
+            queue.find_map(|queued| if let Body::File(file) = &queued.body { Some(file.clone()) } else { None })
+        };
+        let mut steps = 0..;
+        let file = loop {
+            if let Some(file) = told(&world) {
+                break file;
+            }
+            if steps.next() == Some(busy) {
+                world.copy(b, 2, "words");
+            }
+            assert!((0..world.phones[b].tasks.len()).any(|index| world.step(b, index)));
+        };
+        assert!(on_the_server(&world, &file) && world.state(a, Scope::Main).file_of(&target()).is_none());
+        world.record(b, Scope::Main, Body::Evict(Evict { blobs: vec![file.blob] }));
+        world.settle();
+        world.upload(a, target(), vec![1; 100], false);
+        world.pass(DAY);
+        assert_eq!(files(&world), 0, "{busy}");
+        for who in [a, b] {
+            assert!(matches!(world.state(who, Scope::Main).file_of(&target()), Some((_, false))));
+            assert!(!world.phones[who].events.iter().any(|event| matches!(event, Event::Missing(_))));
+        }
+        world.check(&[a, b]);
+    }
+}
+
+/// Nor does it take along what a file of another message has replaced: that one keeps its week.
+#[test]
+fn another_one_is_removed() {
+    let (mut world, a, b, first) = with_a_file();
+    world.copy(a, 2, "another photo");
+    let other = Target::Copy(key(2));
+    world.upload(a, other.clone(), vec![3; 100], false);
+    world.upload(b, target(), vec![2; 200], true);
+    world.settle();
+    let blob = world.state(a, Scope::Main).file_of(&other).unwrap().0.blob;
+    world.record(a, Scope::Main, Body::Evict(Evict { blobs: vec![blob] }));
+    world.settle();
+    assert!(files(&world) == 2 && on_the_server(&world, &first));
+    world.pass(9 * DAY);
+    assert!(files(&world) == 1 && on_the_server(&world, &file_at(&world, b)));
+    world.check(&[a, b]);
+}

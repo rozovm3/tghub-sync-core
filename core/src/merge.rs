@@ -1080,10 +1080,8 @@ impl State {
             Body::File(file) => {
                 let message = file.target.message();
                 let version = matches!(&file.target, Target::Version(key) if self.dead_versions.contains(key));
-                version
-                    || self.dead.contains(message)
-                    || self.is_file_erased(&file.target)
-                    || self.evicted.contains(&file.blob)
+                // One that has been evicted still says that there was a file: it is not to be uploaded again.
+                version || self.dead.contains(message) || self.is_file_erased(&file.target)
             }
             _ => false,
         }
