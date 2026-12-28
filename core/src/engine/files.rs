@@ -246,7 +246,7 @@ impl Engine {
     fn drop_download(&mut self, blob: Id) {
         let Some(Receiving { order, mut waiting, .. }) = self.downloads.remove(&blob) else { return };
         self.delete(row(DOWNLOAD, &[&blob]), Class::Plain);
-        // An answer that is still to come is not for the next one: another task takes the place of this.
+        // An answer that is still to come is not for the next one: it is not looked at.
         let lane = &mut self.lanes[FILES];
         let of = |job: &Job| matches!(job, Job::GetKey(id) | Job::GetPart(id) | Job::ReadBack(id) if *id == blob);
         lane.idle |= lane.busy.as_ref().is_some_and(|(_, job, _)| of(job));

@@ -693,10 +693,11 @@ fn asked_for_together() {
 }
 
 /// Cancelled and asked for again while an answer is on its way: that one does not count for the new download.
+/// Also if that cannot begin at once, because the session has run out or the server has asked for a pause.
 #[test]
 fn an_answer_to_the_download_before() {
-    for restarted in [false, true] {
-        for steps in 0..9 {
+    for (restarted, held_up) in (0..6).map(|case| (case > 2, case % 3)) {
+        for steps in 0..12 {
             let mut world = World::new();
             let a = world.first();
             let b = world.connect(a);
@@ -729,6 +730,12 @@ fn an_answer_to_the_download_before() {
                 late.push(Answered { task: id, result });
             }
             let done = !answered(&world, b, since).is_empty();
+            let engine = &mut world.phones[b].engine;
+            match (held_up, &mut engine.session) {
+                (1, Some(session)) => session.until = world.now,
+                (2, _) => engine.lanes[FILES].retry_at = world.now + MINUTE,
+                _ => {}
+            }
             world.must(b, Command::Cancel(target()));
             world.phones[b].coming.clear();
             world.must(b, download);
@@ -738,7 +745,7 @@ fn an_answer_to_the_download_before() {
             }
             world.settle();
             let told = answered(&world, b, since);
-            assert_eq!(told, vec![(at(1), None); 1 + usize::from(done)], "{restarted} {steps}");
+            assert_eq!(told, vec![(at(1), None); 1 + usize::from(done)], "{restarted} {held_up} {steps}");
             assert!(!world.phones[a].events.iter().any(|event| matches!(event, Event::Missing(_))));
             assert_eq!(files(&world), 1);
             world.check(&[a, b]);

@@ -139,7 +139,7 @@ enum Job {
 #[derive(Default)]
 struct Lane {
     busy: Option<(u64, Job, Option<Asked>)>,
-    /// The task only waits for news and may be dropped.
+    /// The task may be dropped: it only waits for news, or is for a download that was given up.
     idle: bool,
     failures: u32,
     retry_at: u64,
@@ -525,7 +525,11 @@ impl Engine {
         let holds = |lane: &Lane| lane.busy.as_ref().is_some_and(|(id, ..)| *id == task);
         let Some(index) = self.lanes.iter().position(holds) else { return };
         let Some((_, job, asked)) = self.lanes[index].busy.take() else { return };
-        self.lanes[index].idle = false;
+        // Of a download that was given up. The same file may have been asked for again since, and nothing could take the
+        // place of this task yet.
+        if core::mem::take(&mut self.lanes[index].idle) && index == FILES {
+            return;
+        }
         let done = match job {
             Job::LoadBatch | Job::LoadSent(_) => self.loaded(job, result),
             Job::ReadPart(blob) => self.read_part(blob, result),
