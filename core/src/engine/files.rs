@@ -65,11 +65,22 @@ pub(super) struct Receiving {
     resumed: bool,
     /// The last one asked for goes first: somebody is looking at it.
     order: u64,
+    /// Asked for meanwhile for other messages with the same file. They come after it, each from the beginning: what has
+    /// come belongs to the first one.
+    waiting: Vec<(Scope, File)>,
 }
 
 impl Receiving {
     pub fn new(row: DownloadRow) -> Self {
-        Self { row, key: None, index: 0, content: Hasher::default(), resumed: false, order: 0 }
+        Self {
+            row,
+            key: None,
+            index: 0,
+            content: Hasher::default(),
+            resumed: false,
+            order: 0,
+            waiting: Vec::new(),
+        }
     }
 }
 
@@ -194,20 +205,29 @@ impl Engine {
         self.next_task += 1;
         if let Some(known) = self.downloads.get_mut(&file.blob) {
             known.order = order;
+            if known.row.file.target != file.target && !known.waiting.contains(&(scope, file.clone())) {
+                known.waiting.push((scope, file));
+            }
             return Ok(());
         }
+        self.begin_download(order, scope, file, Vec::new());
+        Ok(())
+    }
+
+    fn begin_download(&mut self, order: u64, scope: Scope, file: File, waiting: Vec<(Scope, File)>) {
         let blob = file.blob;
-        let mut download = Receiving::new(DownloadRow { scope, file, done: 0 });
-        download.order = order;
+        let download = Receiving { order, waiting, ..Receiving::new(DownloadRow { scope, file, done: 0 }) };
         self.put(row(DOWNLOAD, &[&blob]), encoded(&download.row));
         self.downloads.insert(blob, download);
-        Ok(())
     }
 
     pub(super) fn cancel(&mut self, target: &Target) {
         let of = |upload: &Sending| upload.row.as_ref().is_some_and(|row| row.target == *target);
         let uploads: Vec<Id> = self.uploads.iter().filter(|(_, u)| of(u)).map(|(blob, _)| *blob).collect();
         uploads.into_iter().for_each(|blob| self.drop_upload(blob));
+        self.downloads
+            .values_mut()
+            .for_each(|download| download.waiting.retain(|(_, file)| file.target != *target));
         let of = |download: &Receiving| download.row.file.target == *target;
         let downloads: Vec<Id> = self.downloads.iter().filter(|(_, d)| of(d)).map(|(blob, _)| *blob).collect();
         downloads.into_iter().for_each(|blob| self.drop_download(blob));
@@ -222,9 +242,17 @@ impl Engine {
         }
     }
 
+    /// Whoever waits for the same file comes next.
     fn drop_download(&mut self, blob: Id) {
-        if self.downloads.remove(&blob).is_some() {
-            self.delete(row(DOWNLOAD, &[&blob]), Class::Plain);
+        let Some(Receiving { order, mut waiting, .. }) = self.downloads.remove(&blob) else { return };
+        self.delete(row(DOWNLOAD, &[&blob]), Class::Plain);
+        // An answer that is still to come is not for the next one: another task takes the place of this.
+        let lane = &mut self.lanes[FILES];
+        let of = |job: &Job| matches!(job, Job::GetKey(id) | Job::GetPart(id) | Job::ReadBack(id) if *id == blob);
+        lane.idle |= lane.busy.as_ref().is_some_and(|(_, job, _)| of(job));
+        if !waiting.is_empty() {
+            let (scope, file) = waiting.remove(0);
+            self.begin_download(order, scope, file, waiting);
         }
     }
 

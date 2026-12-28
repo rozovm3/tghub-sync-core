@@ -2,6 +2,7 @@
 
 use super::world::*;
 use super::*;
+use crate::blob::PART as PART_SIZE;
 use crate::record::*;
 
 fn target() -> Target {
@@ -634,4 +635,113 @@ fn one_or_both_are_lost() {
 #[ignore = "takes some minutes"]
 fn lost_many_times() {
     lost(16);
+}
+
+/// What has come of the answers for these files: the messages, and whether it failed.
+fn answered(world: &World, who: usize, since: usize) -> Vec<(MsgId, Option<FileFailure>)> {
+    let events = world.phones[who].events[since..].iter();
+    let told = events.filter_map(|event| match event {
+        Event::Downloaded(file) => Some((file.target.message().within(), None)),
+        Event::FileFailed(failed) => Some((failed.target.message().within(), Some(failed.reason))),
+        _ => None,
+    });
+    told.collect()
+}
+
+/// Several messages with the same file, asked for at the same time: each is answered, or was cancelled.
+#[test]
+fn asked_for_together() {
+    for lost in [false, true] {
+        for cancelled in [None, Some(1), Some(2), Some(3)] {
+            for steps in 0..8 {
+                let mut world = World::new();
+                let a = world.first();
+                let b = world.connect(a);
+                let data = vec![7; 2 * PART_SIZE + 5];
+                for id in 1..4 {
+                    world.copy(a, id, "the same video");
+                    world.upload(a, Target::Copy(key(id)), data.clone(), false);
+                    world.settle();
+                }
+                if lost {
+                    world.server.blobs.retain(|_, blob| blob.key.is_none());
+                }
+                let since = world.phones[b].events.len();
+                for id in [1, 2, 3, 2] {
+                    let (file, _) =
+                        world.phones[b].view.shown.files[&(Scope::Main, Target::Copy(key(id)))].clone();
+                    world.must(b, Command::Download(Download { scope: Scope::Main, file }));
+                }
+                for _ in 0..steps {
+                    (0..world.phones[b].tasks.len()).any(|index| world.step(b, index));
+                }
+                let early = answered(&world, b, since);
+                if let Some(id) = cancelled {
+                    world.must(b, Command::Cancel(Target::Copy(key(id))));
+                }
+                world.settle();
+                let told = answered(&world, b, since);
+                let failure = lost.then_some(FileFailure::Gone);
+                let gone = |id: &u32| cancelled == Some(*id) && !early.contains(&(at(*id), failure));
+                let expected: Vec<_> = (1..4).filter(|id| !gone(id)).map(|id| (at(id), failure)).collect();
+                assert_eq!(told, expected, "{lost} {cancelled:?} {steps}");
+                assert!(world.phones[b].engine.downloads.is_empty());
+                world.check(&[a, b]);
+            }
+        }
+    }
+}
+
+/// Cancelled and asked for again while an answer is on its way: that one does not count for the new download.
+#[test]
+fn an_answer_to_the_download_before() {
+    for restarted in [false, true] {
+        for steps in 0..9 {
+            let mut world = World::new();
+            let a = world.first();
+            let b = world.connect(a);
+            let data: Vec<u8> = (0..3 * PART_SIZE + 5).map(|n| (n / 1000) as u8).collect();
+            world.copy(a, 1, "video");
+            world.upload(a, target(), data, false);
+            world.settle();
+            let (file, _) = world.phones[b].view.shown.files[&(Scope::Main, target())].clone();
+            let download = Command::Download(Download { scope: Scope::Main, file: file.clone() });
+            let since = world.phones[b].events.len();
+            world.must(b, download.clone());
+            for step in 0..steps {
+                if restarted && step == 4 {
+                    world.restart(b);
+                    world.must(b, Command::Listen(true));
+                }
+                (0..world.phones[b].tasks.len()).any(|index| world.step(b, index));
+            }
+            // Every task it has now is answered at once, but the answers come later.
+            let mut late = Vec::new();
+            for Task { id, action, .. } in world.phones[b].tasks.clone() {
+                let result = match action {
+                    Action::Send(Send { body, .. }) => world.server.handle(world.now, &body, true),
+                    Action::Read(ReadPart { blob, offset, length, .. }) => {
+                        let file = &world.phones[b].coming[&blob];
+                        file.get(offset as usize..(offset + u64::from(length)) as usize).map(Vec::from)
+                    }
+                    Action::Load(_) => continue,
+                };
+                late.push(Answered { task: id, result });
+            }
+            let done = !answered(&world, b, since).is_empty();
+            world.must(b, Command::Cancel(target()));
+            world.phones[b].coming.clear();
+            world.must(b, download);
+            for answer in late {
+                world.phones[b].tasks.retain(|task| task.id != answer.task);
+                world.must(b, Command::Answer(answer));
+            }
+            world.settle();
+            let told = answered(&world, b, since);
+            assert_eq!(told, vec![(at(1), None); 1 + usize::from(done)], "{restarted} {steps}");
+            assert!(!world.phones[a].events.iter().any(|event| matches!(event, Event::Missing(_))));
+            assert_eq!(files(&world), 1);
+            world.check(&[a, b]);
+        }
+    }
 }

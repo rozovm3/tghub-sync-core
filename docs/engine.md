@@ -478,12 +478,18 @@ that never happens, for good. Then it is kept for another week, as the new one m
 a while both need room. If there is none, `NoRoom` comes, the old one stays, and the new one is tried again every hour; to
 make room at once pass `Evict` for the old one. Once the new one is there, an `Evict` for it takes the replaced ones of
 that message along. Only if the new one is smaller does the old one go before it, with the larger ones it has replaced. If
-another message uses one of those, it stays and counts for this one again.
+another message uses one of those, it stays and counts for this one again, also if the server has lost it. Then the next
+`Missing`, after the engine has looked for lost files again, puts that right.
 
 **Download.** Pass the `File` of the event in `Download`. `Part` brings pieces, in order: write each at `offset` of a
 temporary file. That file is complete only with `Downloaded`: only then has the whole been checked, so do not open it
 earlier. After a restart the engine reads back what it had and goes on, so keep the temporary file, and make sure that
 it is on the disk before the changes are saved. If it is lost, answer `Read` with `None`. `FileFailed`: delete it.
+
+Several messages may have the same file, with the same id. Pass `Download` for each that is to have it: they come one
+after the other, each from the beginning and with its own `Downloaded` or `FileFailed`. Only the one that is coming is
+remembered over a restart. So pass `Download` again then for all that have not come; for one that is coming that changes
+nothing.
 
 `Cancel` stops both for one message. `Missing`: the server has lost a file, or what it has cannot be opened, as this
 device or another one has found (`FileFailed(Wrong)` there); if it is here, `Upload` with `again: true`.
